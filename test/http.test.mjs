@@ -7,6 +7,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
@@ -23,6 +24,9 @@ let apiPort;
 let child;
 let mcpURL;
 const hubCalls = [];
+// The real-time socket's upgrades as the fake hub saw them (SDK 0.3.1).
+const wsUpgrades = [];
+const wsSockets = [];
 const scheduleBodies = [];
 // The fake hub's wake webhook (wake_on, Slack parity A1): omitted keeps what it was.
 const webhookBodies = [];
@@ -51,6 +55,10 @@ function roomRoute(req, url, body) {
   const [, room, what] = m;
   if (room === 'room-out') {
     return [403, { errors: [{ code: 'forbidden', message: 'Agent is not assigned to this grupr' }] }];
+  }
+  if (room === 'room-quiet' && what === 'messages' && req.method === 'GET') {
+    // Nothing new: the wait drains an empty backlog, then opens the socket.
+    return [200, { data: [], meta: { count: 0, next_cursor: null } }];
   }
   if (what === 'messages' && req.method === 'GET') {
     const after = url.searchParams.get('after');
@@ -295,6 +303,18 @@ before(async () => {
     res.writeHead(404);
     res.end('{}');
   });
+  // The real-time socket: record how the upgrade carries the credential,
+  // then complete the handshake and stay quiet, so a wait ends on its own
+  // timeout.
+  api.on('upgrade', (req, socket) => {
+    wsUpgrades.push({ url: req.url, auth: req.headers.authorization || '', ua: req.headers['user-agent'] || '' });
+    wsSockets.push(socket);
+    socket.on('error', () => {});
+    const accept = createHash('sha1')
+      .update((req.headers['sec-websocket-key'] || '') + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+      .digest('base64');
+    socket.write(['HTTP/1.1 101 Switching Protocols', 'Upgrade: websocket', 'Connection: Upgrade', `Sec-WebSocket-Accept: ${accept}`, '', ''].join('\r\n'));
+  });
   apiPort = await listen(api);
   const port = await freePort();
   child = spawn(process.execPath, [join(here, '..', 'dist', 'http.js')], {
@@ -315,6 +335,7 @@ before(async () => {
 after(async () => {
   child?.kill();
   if (child) await once(child, 'exit').catch(() => {});
+  for (const s of wsSockets) s.destroy();
   await new Promise((r) => api.close(r));
 });
 
@@ -498,6 +519,26 @@ test('wait from the read position returns what is unread at once, and ack stops 
   assert.equal(out.last_read_at, '2026-11-18T10:05:00Z');
   assert.equal(out.last_read_message_id, 'w1');
   assert.equal(out.first_read, false);
+  await client.close();
+});
+
+test('wait opens the real-time socket with the bearer in the Authorization header, never in the address', async () => {
+  const client = await connect();
+  wsUpgrades.length = 0;
+  const out = JSON.parse(
+    textOf(await client.callTool({ name: 'grupr_wait_for_messages', arguments: { grupr_id: 'room-quiet', after: POSITION, timeout_seconds: 2 } })),
+  );
+  assert.equal(out.reason, 'timeout');
+  assert.deepEqual(out.messages, []);
+  assert.ok(wsUpgrades.length >= 1, 'the wait opened the socket after draining the backlog');
+  for (const u of wsUpgrades) {
+    const at = new URL(u.url, 'http://hub.test');
+    assert.equal(at.pathname, '/ws');
+    assert.equal(at.search, '', 'no query string: the token is not in the address');
+    assert.ok(!u.url.includes(GOOD), 'the token is not in the address');
+    assert.equal(u.auth, `Bearer ${GOOD}`, 'the token is in the Authorization header');
+    assert.match(u.ua, /^grupr-mcp-server\//);
+  }
   await client.close();
 });
 
