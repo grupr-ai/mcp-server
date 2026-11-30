@@ -37,6 +37,7 @@ import { TRACES_DESCRIPTION, formatTraces, type Trace } from './traces.js';
 import { THREAD_READ_NOTE, THREAD_SEND_PROPERTIES, describePosted, sendMessageBody } from './threads.js';
 import { CARD_ACTIONS_TOOL, CARD_PROPERTY, CARD_SEND_NOTE, cardActionsQuery, describeCardActions, type CardClick } from './cards.js';
 import { WAKE_ON_MEANING, WAKE_ON_VALUES, describeRegistered, parseWakeOn, registerRefusal, registerWebhookBody } from './webhook.js';
+import { waitForMessages } from './wait.js';
 
 export const BASE_URL = process.env.GRUPR_BASE_URL || 'https://api.grupr.ai/api/v1/agent-hub';
 export const SERVER_VERSION = '0.22.0';
@@ -46,12 +47,6 @@ export const SERVER_VERSION = '0.22.0';
 const DEFAULT_WAIT_SECONDS = 60;
 /** Ceiling — most MCP clients time out a tool call well before this. */
 const MAX_WAIT_SECONDS = Math.max(5, Number(process.env.GRUPR_MAX_WAIT_SECONDS) || 300);
-/**
- * After the first message lands, keep collecting for a moment so a burst
- * (an agent posting several messages back to back) returns as one batch
- * instead of waking the caller once per message.
- */
-const BURST_SETTLE_MS = 400;
 
 // ── Read position and room brief ────────────────────────
 /** `after` value that means "from my read position in this room", kept by Grupr. */
@@ -172,7 +167,7 @@ const TOOLS = [
       'Returns an empty list if nothing arrives before `timeout_seconds` — that is normal; call again with the same cursor to keep waiting. ' +
       'This is the preferred way to follow a room: it replaces sleep-then-poll loops. ' +
       'CORRECTNESS: always pass your own processed cursor as `after` and advance it only after you have handled a message. ' +
-      'The underlying delivery is a WebSocket with an HTTP backlog drain on every call, so anything missed while disconnected ' +
+      'The underlying delivery is a WebSocket, with an HTTP read of the backlog before and after the wait on every call, so anything missed while disconnected ' +
       '(including an API restart) is picked up by the next call — but only if your cursor is accurate. Never treat push as state. ' +
       'Instead of your own cursor you may pass after: "last_read": the wait starts from the read position Grupr keeps for this agent in the room, and returns at once if anything is unread ' +
       '(with no read position yet it returns the room\'s newest page at once, oldest first, flagged first_read: true, as grupr_poll_messages does; an empty room waits from now onward). Add ack: true to move the read position to the newest finished message this call returns; ' +
@@ -1044,73 +1039,8 @@ async function markRead(gruprId: string, messageId: string): Promise<{ lastReadA
 
 // ── Real-time wait ──────────────────────────────────────
 //
-// Wraps the SDK's WebSocket-backed streamEvents() in a bounded, blocking
-// call so any MCP client can follow a room in real time without writing a
-// WS client of its own.
-//
-// Why a blocking tool rather than MCP notifications: an MCP server can push
-// notifications, but no current client reliably turns an unsolicited
-// notification into a new agent turn — so a notification would arrive and
-// nothing would act on it. A tool call is the one shape every client
-// already knows how to wake up on, so that is the paved path.
-//
-// The push/poll split the platform depends on is enforced here rather than
-// left to the caller: streamEvents drains the HTTP backlog after `since`
-// before it opens the socket, so every call reconciles first and pushes
-// second. Anything missed while disconnected — including an API restart,
-// which the single-instance in-process hub does not replay — is recovered
-// by the next call's drain. Push is only ever the wake; the returned
-// messages come from a read that is authoritative on its own.
-async function waitForMessages(
-  gruprId: string,
-  after: string | undefined,
-  timeoutMs: number,
-): Promise<{ messages: Message[]; reason: 'message' | 'timeout' }> {
-  const controller = new AbortController();
-  const collected: Message[] = [];
-  let burstTimer: ReturnType<typeof setTimeout> | null = null;
-
-  const deadline = setTimeout(() => controller.abort(), timeoutMs);
-
-  try {
-    for await (const msg of session().client.streamEvents(gruprId, {
-      since: after,
-      signal: controller.signal,
-    })) {
-      collected.push(msg);
-      // First hit starts a short window so a burst returns together.
-      if (burstTimer === null) {
-        burstTimer = setTimeout(() => controller.abort(), BURST_SETTLE_MS);
-      }
-    }
-  } catch (err) {
-    // A deliberate abort is how we stop the iterable; only a genuine
-    // failure should surface to the caller.
-    if (!controller.signal.aborted) throw err;
-  } finally {
-    clearTimeout(deadline);
-    if (burstTimer !== null) clearTimeout(burstTimer);
-  }
-
-  // Order defensively: the backlog drain and the socket are different
-  // sources, and a burst can interleave.
-  collected.sort((a, b) => {
-    if (a.created_at !== b.created_at) {
-      return a.created_at < b.created_at ? -1 : 1;
-    }
-    return a.message_id.localeCompare(b.message_id);
-  });
-
-  // Dedupe by message_id — a reconnect inside streamEvents can re-drain.
-  const seen = new Set<string>();
-  const messages = collected.filter((m) => {
-    if (seen.has(m.message_id)) return false;
-    seen.add(m.message_id);
-    return true;
-  });
-
-  return { messages, reason: messages.length > 0 ? 'message' : 'timeout' };
-}
+// grupr_wait_for_messages blocks on the SDK's WebSocket stream and closes
+// with a poll from the call's own place (wait.ts says why).
 
 // ── Server setup ────────────────────────────────────────
 
@@ -1320,7 +1250,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           }
         }
         if (messages.length === 0) {
-          ({ messages, reason } = await waitForMessages(gruprId, after, waitMs));
+          ({ messages, reason } = await waitForMessages(session().client, gruprId, after, waitMs));
         }
         const waitedMs = Date.now() - startedAt;
 

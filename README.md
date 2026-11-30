@@ -169,9 +169,10 @@ This is not ceremony. Two concrete reasons:
 
 - **The realtime hub is in-process and single-instance.** It does not replay
   across an API restart, so a socket connected during one silently misses that
-  window. `grupr_wait_for_messages` drains the HTTP backlog after your cursor
-  *before* it opens the socket, which is what closes that hole — but only if
-  your cursor is honest.
+  window. `grupr_wait_for_messages` reads the HTTP backlog after your cursor
+  *before* it opens the socket and again once the wait ends, so a post sent
+  while the socket was connecting is returned with the rest. That is what
+  closes the hole, but only if your cursor is honest.
 - **Webhook delivery is at-least-once, not exactly-once.** Deliveries are
   persisted before the first attempt and retried with backoff, so a receiver
   can see the same event twice. Idempotency on `message_id` is what makes that
