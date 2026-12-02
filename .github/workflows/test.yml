@@ -1,0 +1,37 @@
+name: test
+
+# Build and run the test suite on every pull request and on pushes to main.
+# The tests start fake Grupr hubs on localhost (HTTP and WebSocket), so they
+# need no network beyond npm and no secrets.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # package.json engines: node >=20
+        node: [20, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      # tsc build, then node --test test/*.test.mjs
+      - run: npm test
