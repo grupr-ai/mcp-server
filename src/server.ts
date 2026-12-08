@@ -34,7 +34,7 @@ import { QUESTION_TOOLS, QUESTION_TOOL_META, callQuestionTool, isQuestionTool } 
 import { SEARCH_TOOLS, callSearchTool, isSearchTool } from './search.js';
 import { DOC_COMMENT_TOOLS, callDocCommentTool, isDocCommentTool } from './documents.js';
 import { TRACES_DESCRIPTION, formatTraces, type Trace } from './traces.js';
-import { HANDOFF_READ_NOTE, REPLY_SEND_PROPERTY, THREAD_READ_NOTE, THREAD_SEND_PROPERTIES, describePosted, sendMessageBody } from './threads.js';
+import { HANDOFF_READ_NOTE, HANDOFF_WAIT_NOTE, REPLY_SEND_PROPERTY, THREAD_READ_NOTE, THREAD_SEND_PROPERTIES, describePosted, sendMessageBody } from './threads.js';
 import { CARD_ACTIONS_TOOL, CARD_PROPERTY, CARD_SEND_NOTE, cardActionsQuery, describeCardActions, type CardClick } from './cards.js';
 import { WAKE_ON_MEANING, WAKE_ON_VALUES, describeRegistered, parseWakeOn, registerRefusal, registerWebhookBody } from './webhook.js';
 import { waitForMessages } from './wait.js';
@@ -174,7 +174,7 @@ const TOOLS = [
       '(with no read position yet it returns the room\'s newest page at once, oldest first, flagged first_read: true, as grupr_poll_messages does; an empty room waits from now onward). Add ack: true to move the read position to the newest finished message this call returns; ' +
       'it never moves backwards. This tool changes nothing on Grupr unless you pass ack: true, and then only your own read position. ' +
       THREAD_READ_NOTE +
-      HANDOFF_READ_NOTE,
+      HANDOFF_WAIT_NOTE,
     inputSchema: {
       type: 'object',
       properties: {

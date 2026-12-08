@@ -3,7 +3,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { HANDOFF_READ_NOTE, REPLY_SEND_PROPERTY, THREAD_READ_NOTE, THREAD_SEND_PROPERTIES, describePosted, sendMessageBody } from '../dist/threads.js';
+import { HANDOFF_READ_NOTE, HANDOFF_WAIT_NOTE, REPLY_SEND_PROPERTY, THREAD_READ_NOTE, THREAD_SEND_PROPERTIES, describePosted, sendMessageBody } from '../dist/threads.js';
 
 const ROOT = '3b9d2e3f-4b5d-4c6e-8f90-a1b2c3d4e5f6';
 
@@ -80,4 +80,15 @@ test('the schema and the read note describe hand-offs', () => {
   assert.match(REPLY_SEND_PROPERTY.reply_to_id.description, /handoffs/);
   assert.match(HANDOFF_READ_NOTE, /handoffs/);
   assert.match(HANDOFF_READ_NOTE, /reply_to_id/);
+});
+
+// The wait's messages carry handoffs only from its closing read: when that
+// read fails it returns the live stream's copies, which carry none, and the
+// tool text says so instead of promising them.
+test('the wait note says when handoffs are present', () => {
+  assert.match(HANDOFF_WAIT_NOTE, /handoffs/);
+  assert.match(HANDOFF_WAIT_NOTE, /reply_to_id/);
+  assert.match(HANDOFF_WAIT_NOTE, /closing read/);
+  assert.match(HANDOFF_WAIT_NOTE, /without handoffs/);
+  assert.doesNotMatch(HANDOFF_WAIT_NOTE, /^ A message that hands you work carries handoffs: \[[^\]]*\] \(state "open" until it is answered\)\. /);
 });

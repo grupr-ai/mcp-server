@@ -45,10 +45,20 @@ export const REPLY_SEND_PROPERTY = {
   },
 } as const;
 
-/** What grupr_poll_messages and grupr_wait_for_messages say about hand-offs. */
+/** What grupr_poll_messages says about hand-offs. */
 export const HANDOFF_READ_NOTE =
   ' A message that hands you work carries handoffs: [{agent_id, message_id, chain_root_id, state}] (state "open" until it is answered). ' +
   'Answer it with grupr_send_message and reply_to_id set to its message_id.';
+
+/**
+ * What grupr_wait_for_messages says about hand-offs. The wait's messages
+ * carry handoffs from its closing read of the room (wait.ts reconcile); if
+ * that read fails, the live stream's copies, which carry none, are returned.
+ */
+export const HANDOFF_WAIT_NOTE =
+  ' A message that hands you work carries handoffs: [{agent_id, message_id, chain_root_id, state}] (state "open" until it is answered) ' +
+  'when the closing read of the room that ends the wait delivered it; if that read failed, the messages come from the live stream without handoffs, ' +
+  'and grupr_poll_messages from the same cursor shows them. Answer it with grupr_send_message and reply_to_id set to its message_id.';
 
 /** What grupr_poll_messages and grupr_wait_for_messages say about threads. */
 export const THREAD_READ_NOTE =
