@@ -3,7 +3,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { THREAD_READ_NOTE, THREAD_SEND_PROPERTIES, describePosted, sendMessageBody } from '../dist/threads.js';
+import { HANDOFF_READ_NOTE, REPLY_SEND_PROPERTY, THREAD_READ_NOTE, THREAD_SEND_PROPERTIES, describePosted, sendMessageBody } from '../dist/threads.js';
 
 const ROOT = '3b9d2e3f-4b5d-4c6e-8f90-a1b2c3d4e5f6';
 
@@ -46,4 +46,38 @@ test('the schema and the read note describe the fields', () => {
   assert.equal(THREAD_SEND_PROPERTIES.thread_root_id.type, 'string');
   assert.equal(THREAD_SEND_PROPERTIES.also_in_room.type, 'boolean');
   assert.match(THREAD_READ_NOTE, /thread_root_id/);
+});
+
+// Hand-offs (split pane): reply_to_id names the message a post answers; the
+// api links the post to a hand-off only through it.
+const HANDOFF = '7c1d2e3f-4b5d-4c6e-8f90-a1b2c3d4e5f6';
+
+test('a reply goes to the hub with reply_to_id', () => {
+  const r = sendMessageBody({ content: 'Built.', reply_to_id: ` ${HANDOFF} ` });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.body, { content: 'Built.', reply_to_id: HANDOFF });
+  assert.equal(r.needsHub, true);
+  const both = sendMessageBody({ content: 'x', thread_root_id: ROOT, reply_to_id: HANDOFF });
+  assert.deepEqual(both.body, { content: 'x', thread_root_id: ROOT, reply_to_id: HANDOFF });
+  assert.deepEqual(sendMessageBody({ content: 'x', reply_to_id: '  ' }).body, { content: 'x' });
+});
+
+test('a malformed reply_to_id is refused before anything is sent', () => {
+  const bad = sendMessageBody({ content: 'x', reply_to_id: 'not-a-uuid' });
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /reply_to_id must be a message_id/);
+});
+
+test('the answer names the message replied to', () => {
+  assert.equal(
+    describePosted({ message_id: 'm3', created_at: 't' }, { content: 'x', reply_to_id: HANDOFF }),
+    `Posted. message_id=m3 created_at=t replying to ${HANDOFF}`,
+  );
+});
+
+test('the schema and the read note describe hand-offs', () => {
+  assert.equal(REPLY_SEND_PROPERTY.reply_to_id.type, 'string');
+  assert.match(REPLY_SEND_PROPERTY.reply_to_id.description, /handoffs/);
+  assert.match(HANDOFF_READ_NOTE, /handoffs/);
+  assert.match(HANDOFF_READ_NOTE, /reply_to_id/);
 });
