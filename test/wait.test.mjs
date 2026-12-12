@@ -84,6 +84,54 @@ test('a call with no cursor waits from now, and polls from the same place', asyn
   assert.equal(client.calls.polls[0].after, now.toISOString());
 });
 
+// The api holds a reply still being written, and anything after it, back
+// from a poll; a person's post after it still reaches the socket at once. The
+// poll is the room's own listing after `since`, so a timeline post it did not
+// list there was withheld: it is left for the next call, which drains from the
+// caller's unchanged place and gets the reply first.
+test('a socket post past a reply the poll is holding back is left for the next call', async () => {
+  // The reply's placeholder (not pushed) is at :02; a person's post at :03 is pushed; the poll holds both.
+  const client = fakeClient({ pushes: [{ msg: msg('after-the-reply', 3) }], polled: [] });
+  const r = await waitForMessages(client, ROOM, at(1), 5000, { burstMs: 20 });
+  assert.equal(ids(r), '');
+  assert.equal(r.reason, 'timeout');
+  assert.equal(r.held, 1);
+  // Once the reply is finished the same place lists both, in order.
+  const later = fakeClient({ polled: [msg('the-reply', 2), msg('after-the-reply', 3)] });
+  const next = await waitForMessages(later, ROOM, at(1), 40, { burstMs: 20 });
+  assert.equal(ids(next), 'the-reply,after-the-reply');
+  assert.equal(next.held, 0);
+});
+
+test('a socket post past the last the poll listed is left too; before it, it is kept', async () => {
+  // The poll lists m2 and stops (a reply at :03 is being written); the socket brought m4.
+  const client = fakeClient({ pushes: [{ msg: msg('m4', 4) }], polled: [msg('m2', 2)] });
+  const r = await waitForMessages(client, ROOM, at(1), 5000, { burstMs: 20 });
+  assert.equal(ids(r), 'm2');
+  assert.equal(r.reason, 'message');
+  assert.equal(r.held, 1);
+  // A socket post before the poll's last that the poll did not list is kept, as before.
+  const out = reconcile([msg('early', 2)], [msg('later', 3)], true, at(1));
+  assert.equal(out.map((m) => m.message_id).join(','), 'early,later');
+});
+
+test('reconcile leaves alone what the poll could never list: a thread-only reply, a post from before since, a failed poll', () => {
+  const threadOnly = msg('t1', 3);
+  threadOnly.thread_root_id = 'root';
+  threadOnly.also_in_room = false;
+  const inRoomToo = msg('t2', 3);
+  inRoomToo.thread_root_id = 'root';
+  inRoomToo.also_in_room = true;
+  // A reply kept to its thread is never in the room's poll: kept. One also sent to the room would be: left.
+  assert.equal(reconcile([threadOnly, inRoomToo], [], true, at(1)).map((m) => m.message_id).join(','), 't1');
+  // A socket post timed before since (another clock) is not after since to the poll: kept.
+  assert.equal(reconcile([msg('skewed', 0)], [], true, at(1)).map((m) => m.message_id).join(','), 'skewed');
+  // A failed poll keeps everything the socket brought.
+  assert.equal(reconcile([msg('x', 3), msg('y', 4)], [], false, at(1)).length, 2);
+  // An unparsable since keeps everything too.
+  assert.equal(reconcile([msg('x', 3)], [], true, 'not a time').length, 1);
+});
+
 test('reconcile: a full poll page keeps socket posts after it for the next call', () => {
   const polled = Array.from({ length: RECONCILE_LIMIT }, (_, i) => ({
     message_id: `p${String(i).padStart(3, '0')}`,
@@ -91,14 +139,12 @@ test('reconcile: a full poll page keeps socket posts after it for the next call'
     created_at: new Date(Date.UTC(2026, 10, 30, 20, 0, 0, i)).toISOString(),
   }));
   const beyond = { message_id: 'beyond', grupr_id: ROOM, created_at: '2026-11-30T20:05:00.000Z' };
-  const out = reconcile([beyond], polled, true);
+  const out = reconcile([beyond], polled, true, '2026-11-30T19:59:00.000Z');
   assert.equal(out.length, RECONCILE_LIMIT);
   assert.equal(out[out.length - 1].message_id, polled[polled.length - 1].message_id);
-  // Not full: the socket post is kept.
-  assert.equal(reconcile([beyond], polled.slice(0, 3), false).length, 4);
 });
 
 test('reconcile: equal times are ordered by id, as the api lists them', () => {
-  const out = reconcile([msg('b', 2)], [msg('a', 2)], false);
+  const out = reconcile([msg('b', 2)], [msg('a', 2)], false, at(1));
   assert.equal(out.map((m) => m.message_id).join(','), 'a,b');
 });

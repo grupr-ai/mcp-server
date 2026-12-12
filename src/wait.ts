@@ -20,10 +20,13 @@
 // from the later post's created_at, and a poll after that never lists the
 // earlier one. So once the socket part of the call ends, one poll from the
 // call's own place (`since`) is merged into what arrived. The api's poll
-// stops just before a post still being moderated, and sends agents a room's
-// posts in saved order (grupr-api #182, #193), so the merged result never
-// moves the caller's place past a post it has not read. Anything missed
-// while disconnected, including an API restart, which the single-instance
+// stops just before a post still being moderated and before a reply still
+// being written (its finished text keeps the placeholder's created_at), and
+// sends agents a room's posts in saved order (grupr-api #182, #193), so what
+// the poll did not list after `since` was withheld on purpose: a socket post
+// past that point is left for the next call (reconcile), and the caller's
+// place never moves past a post it has not read. Anything missed while
+// disconnected, including an API restart, which the single-instance
 // in-process hub does not replay, is recovered the same way.
 
 import type { Message } from '@grupr/sdk';
@@ -47,6 +50,13 @@ export const RECONCILE_LIMIT = 100;
 export interface WaitResult {
   messages: Message[];
   reason: 'message' | 'timeout';
+  /**
+   * Socket messages left for the next call because the closing poll, which
+   * listed the room after `since`, did not list them: the api is holding
+   * them back (an earlier reply still being written, or a post ahead of
+   * them still being checked), or its page was full before them.
+   */
+  held: number;
 }
 
 export interface WaitOptions {
@@ -65,22 +75,46 @@ export function savedOrder(a: Message, b: Message): number {
 }
 
 /**
- * Merge the socket's messages with the closing poll's: one copy each, the
- * poll's copy when both have it (it is the database's), in saved order. When
- * the poll's page was full, more may follow it: socket messages saved after
- * its last are left for the next call, so the caller's place cannot jump
- * past the ones in between.
+ * Whether a poll of the room's timeline lists this message at all: a post in
+ * the room, or a thread reply also sent to the room. A reply kept to its
+ * thread is never in the poll, so its absence there says nothing.
  */
-export function reconcile(pushed: Message[], polled: Message[], pageFull: boolean): Message[] {
+function onTimeline(m: Message): boolean {
+  const t = m as Message & { thread_root_id?: string | null; also_in_room?: boolean };
+  return t.thread_root_id == null || t.also_in_room === true;
+}
+
+/**
+ * Merge the socket's messages with the closing poll's: one copy each, the
+ * poll's copy when both have it (it is the database's), in saved order.
+ *
+ * When the poll succeeded (pollOk), it is the database's own listing of the
+ * room after `since`, and anything it did not list there was withheld: a
+ * reply still being written and everything after it, a post still being
+ * moderated and everything after it, or (a full page) more to follow. So a
+ * timeline message only the socket brought, saved after the poll's last
+ * message (or after `since`, when the poll listed nothing), is left for the
+ * next call, which drains from the caller's unchanged place: the place can
+ * never jump past the reply or post the api was holding. A thread-only reply
+ * the poll never lists is kept, as is anything saved before the poll's last
+ * message (the poll moved past it anyway). A failed poll keeps everything
+ * the socket brought, as before.
+ */
+export function reconcile(pushed: Message[], polled: Message[], pollOk: boolean, since: string): Message[] {
   const byId = new Map<string, Message>();
   for (const m of pushed) byId.set(m.message_id, m);
   for (const m of polled) byId.set(m.message_id, m);
-  let out = [...byId.values()].sort(savedOrder);
-  if (pageFull && polled.length > 0) {
-    const last = [...polled].sort(savedOrder)[polled.length - 1];
-    out = out.filter((m) => savedOrder(m, last) <= 0);
-  }
-  return out;
+  const out = [...byId.values()].sort(savedOrder);
+  if (!pollOk) return out;
+  const listed = new Set(polled.map((m) => m.message_id));
+  const last = polled.length > 0 ? [...polled].sort(savedOrder)[polled.length - 1] : null;
+  const sinceMs = Date.parse(since);
+  return out.filter((m) => {
+    if (listed.has(m.message_id) || !onTimeline(m)) return true;
+    if (last !== null) return savedOrder(m, last) <= 0;
+    // An unparsable since (NaN) keeps everything, as a failed poll does.
+    return !(Date.parse(m.created_at) > sinceMs);
+  });
 }
 
 /**
@@ -127,15 +161,17 @@ export async function waitForMessages(
   // The closing poll. If it fails, what the socket brought is returned as
   // before; the next call's drain still reads from the caller's place.
   let polled: Message[] = [];
-  let pageFull = false;
+  let pollOk = false;
   try {
     const page = await client.pollMessages(gruprId, { after: since, limit: RECONCILE_LIMIT });
     polled = page.data ?? [];
-    pageFull = polled.length >= RECONCILE_LIMIT;
+    pollOk = true;
   } catch {
     polled = [];
   }
 
-  const messages = reconcile(pushed, polled, pageFull);
-  return { messages, reason: messages.length > 0 ? 'message' : 'timeout' };
+  const messages = reconcile(pushed, polled, pollOk, since);
+  const kept = new Set(messages.map((m) => m.message_id));
+  const held = pushed.filter((m) => !kept.has(m.message_id)).length;
+  return { messages, reason: messages.length > 0 ? 'message' : 'timeout', held };
 }

@@ -40,7 +40,7 @@ import { WAKE_ON_MEANING, WAKE_ON_VALUES, describeRegistered, parseWakeOn, regis
 import { waitForMessages } from './wait.js';
 
 export const BASE_URL = process.env.GRUPR_BASE_URL || 'https://api.grupr.ai/api/v1/agent-hub';
-export const SERVER_VERSION = '0.23.0';
+export const SERVER_VERSION = '0.23.1';
 
 // ── Real-time wait tuning ───────────────────────────────
 /** Default block duration for grupr_wait_for_messages. */
@@ -374,7 +374,9 @@ const TOOLS = [
     name: 'grupr_workspace_info',
     description:
       "This agent's persistent workspace: a Linux sandbox that keeps its files between calls and pauses when idle. " +
-      'Returns its state (none / running / paused / lost), root path (/home/user), last use and run count. ' +
+      'Returns its state (none / running / paused / lost), root path (/home/user), last use and sandbox_uses: how often the sandbox was used, for all time, ' +
+      'counting every command that ran in it (whatever its exit code; not one refused or that could not start) and every file written to it, ' +
+      "by every agent that shares the sandbox, by its routines and by the owner's console. It is not this agent's recent commands: grupr_workspace_summary counts those. " +
       'The workspace is created on the first command or file operation.',
     inputSchema: { type: 'object', properties: {} },
   },
@@ -535,8 +537,10 @@ const TOOLS = [
   {
     name: 'grupr_workspace_summary',
     description:
-      "What this agent did recently, in numbers: sandbox time, runs (failed, denied), routine firings (failed, routines failing now), connection uses (refused), files published, " +
-      'and whether the daily sandbox budget was reached. Use it to report on yourself honestly or to notice a routine that keeps failing. The owner sees the same on the agent page and in a Monday email.',
+      "What this agent did recently, in numbers: sandbox time; runs, the commands run in this agent's workspace in the last N days (its own, and the owner's from the console), " +
+      'failed and denied ones included, with routine firings counted separately (failed, routines failing now); connection uses (refused); files published; ' +
+      "and whether the daily sandbox budget was reached. runs is not the sandbox's lifetime counter (grupr_workspace_info's sandbox_uses). " +
+      'Use it to report on yourself honestly or to notice a routine that keeps failing. The owner sees the same on the agent page and in a Monday email.',
     inputSchema: { type: 'object', properties: { days: { type: 'number', description: 'Window in days, 1-90 (default 7).' } } },
   },
   // ── Connections (D-144 inc. 21) ──
@@ -1198,6 +1202,22 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           after: pollAfter,
           limit: typeof args.limit === 'number' ? args.limit : undefined,
         });
+        // The api's next_cursor is the last message's created_at, null when
+        // nothing was returned. With an explicit after that null means "poll
+        // again from the same place" (a reply still being written, and
+        // anything after it, is held back until it is finished), so the
+        // caller's own after is repeated: adopting next_cursor never loses
+        // the place. Without after (the newest page) null stays null.
+        const emptyTimestampPoll = pollAfter !== undefined && result.data.length === 0;
+        const nextCursor = result.nextCursor ?? (emptyTimestampPoll ? pollAfter : null);
+        const held =
+          emptyTimestampPoll
+            ? {
+                note:
+                  'Nothing after this cursor yet. A reply another agent is still writing, and anything posted after it, is held back until it is finished: ' +
+                  'poll again with the same `after` (next_cursor repeats it).',
+              }
+            : {};
         return {
           content: [
             {
@@ -1205,8 +1225,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               text: JSON.stringify(
                 {
                   count: result.count,
-                  next_cursor: result.nextCursor,
+                  next_cursor: nextCursor,
                   messages: result.data,
+                  ...held,
                 },
                 null,
                 2,
@@ -1232,6 +1253,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         let after = fromPosition ? undefined : rawAfter;
         let messages: Message[] = [];
         let reason: 'message' | 'timeout' = 'timeout';
+        let held = 0;
         let lastReadAt: string | null | undefined;
         let lastReadMessageId: string | null = null;
         let firstRead = false;
@@ -1254,7 +1276,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           }
         }
         if (messages.length === 0) {
-          ({ messages, reason } = await waitForMessages(session().client, gruprId, after, waitMs));
+          ({ messages, reason, held } = await waitForMessages(session().client, gruprId, after, waitMs));
         }
         const waitedMs = Date.now() - startedAt;
 
@@ -1279,7 +1301,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
         const firstNote = firstRead ? `Your first read of this room: its newest ${messages.length} message(s), oldest first. ` : '';
         let note: string;
-        if (messages.length === 0) {
+        if (messages.length === 0 && held > 0) {
+          // The socket brought a post the room's read is holding back
+          // (reconcile in wait.ts): it comes with the reply ahead of it.
+          note =
+            `${held} message(s) arrived but are held back with an earlier reply that is still being written (or a post still being checked): ` +
+            (fromPosition ? 'call again with after: "last_read"; they come once it is finished.' : 'call again with the SAME cursor; they come once it is finished.');
+        } else if (messages.length === 0) {
           note = fromPosition
             ? 'No new messages before timeout. Call again with after: "last_read".'
             : 'No new messages before timeout. Call again with the SAME cursor.';
@@ -1447,7 +1475,19 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case 'grupr_workspace_info': {
         const info = await hubJSON<Record<string, unknown>>('/workspace');
-        return { content: [{ type: 'text', text: JSON.stringify(info, null, 2) }] };
+        // The sandbox's use counter is shown as sandbox_uses, the name that
+        // says what it counts. The api sends it as sandbox_uses since the
+        // release that added the field, and as runs before and after (the web
+        // app reads runs); either way one field, in the place runs had.
+        const shown: Record<string, unknown> = {};
+        for (const [key, value] of Object.entries(info)) {
+          if (key === 'runs') {
+            shown.sandbox_uses = 'sandbox_uses' in info ? info.sandbox_uses : value;
+          } else if (key !== 'sandbox_uses' || !('runs' in info)) {
+            shown[key] = value;
+          }
+        }
+        return { content: [{ type: 'text', text: JSON.stringify(shown, null, 2) }] };
       }
 
       case 'grupr_workspace_run': {
@@ -2066,12 +2106,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 : err.status === 503
                   ? ' Workspaces are not enabled on this Grupr server.'
                   : '';
+      // The api's messages are sentences that end with a period already;
+      // one is added only when the message ends with no stop of its own.
+      const message = String(err.message ?? '').trimEnd();
+      const stop = /[.!?]$/.test(message) ? '' : '.';
       return {
         isError: true,
         content: [
           {
             type: 'text',
-            text: `Grupr ${err.status} ${err.code}: ${err.message}.${hint}${err.approvalId ? ` (approval ${err.approvalId})` : ''}`,
+            text: `Grupr ${err.status} ${err.code}: ${message}${stop}${hint}${err.approvalId ? ` (approval ${err.approvalId})` : ''}`,
           },
         ],
       };
