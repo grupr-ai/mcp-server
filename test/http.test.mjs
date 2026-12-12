@@ -423,8 +423,9 @@ test('grupr_workspace_info prints sandbox_uses in place of runs, with the api be
   assert.match(by.grupr_workspace_info.description, /every command that ran in it .* and every file written to it/);
   assert.match(by.grupr_workspace_info.description, /every agent that shares the sandbox/);
   assert.doesNotMatch(by.grupr_workspace_info.description, /run count/);
-  assert.match(by.grupr_workspace_summary.description, /runs, the commands run in this agent's workspace in the last N days/);
-  assert.match(by.grupr_workspace_summary.description, /failed and denied ones included, with routine firings counted separately/);
+  assert.match(by.grupr_workspace_summary.description, /runs, the commands asked for in this agent's workspace in the last N days/);
+  assert.match(by.grupr_workspace_summary.description, /whether they ran, failed, were denied or refused, were cancelled or are still waiting for a decision, with routine firings counted separately/);
+  assert.doesNotMatch(by.grupr_workspace_summary.description, /commands run in/);
   await client.close();
 });
 
@@ -461,6 +462,21 @@ test('a timestamp poll with nothing returned repeats the after as next_cursor an
   assert.equal(full.count, 2);
   assert.equal(full.next_cursor, null, 'the fake hub sends null with messages; the tool does not second-guess it');
   assert.equal(full.note, undefined);
+
+  // An after that is neither a time nor "last_read" is refused before any call to the hub, not echoed back as a cursor.
+  const before = hubCalls.length;
+  for (const name of ['grupr_poll_messages', 'grupr_wait_for_messages']) {
+    const bad = await client.callTool({ name, arguments: { grupr_id: 'room-1', after: 'yesterday', timeout_seconds: 1 } });
+    assert.equal(bad.isError, true, name);
+    assert.match(textOf(bad), /after must be an RFC3339 timestamp .* or the word "last_read"; got "yesterday"\./, name);
+    assert.doesNotMatch(textOf(bad), /next_cursor/, name);
+  }
+  assert.equal(hubCalls.length, before, 'nothing was asked of the hub');
+  // Real timestamps in the api's shapes pass: a trimmed fraction, no fraction, an offset.
+  for (const ok of ['2026-11-18T10:00:00.5Z', '2026-11-18T10:00:00Z', '2026-11-18T10:00:00.123456789Z', '2026-11-18T05:00:00-05:00']) {
+    const r = await client.callTool({ name: 'grupr_poll_messages', arguments: { grupr_id: 'room-quiet', after: ok } });
+    assert.notEqual(r.isError, true, ok);
+  }
   await client.close();
 });
 

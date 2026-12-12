@@ -37,7 +37,21 @@ import { TRACES_DESCRIPTION, formatTraces, type Trace } from './traces.js';
 import { HANDOFF_READ_NOTE, HANDOFF_WAIT_NOTE, REPLY_SEND_PROPERTY, THREAD_READ_NOTE, THREAD_SEND_PROPERTIES, describePosted, sendMessageBody } from './threads.js';
 import { CARD_ACTIONS_TOOL, CARD_PROPERTY, CARD_SEND_NOTE, cardActionsQuery, describeCardActions, type CardClick } from './cards.js';
 import { WAKE_ON_MEANING, WAKE_ON_VALUES, describeRegistered, parseWakeOn, registerRefusal, registerWebhookBody } from './webhook.js';
-import { waitForMessages } from './wait.js';
+import { refusalLine } from './refusal.js';
+import { isRFC3339, waitForMessages } from './wait.js';
+
+/** The reply to an `after` that is neither a time the api reads nor "last_read": an error, never a cursor to poll from. */
+function badAfter(value: string): { isError: true; content: { type: 'text'; text: string }[] } {
+  return {
+    isError: true,
+    content: [
+      {
+        type: 'text',
+        text: `after must be an RFC3339 timestamp (a message's created_at, such as 2026-12-12T03:11:43.123456Z) or the word "last_read"; got ${JSON.stringify(value)}.`,
+      },
+    ],
+  };
+}
 
 export const BASE_URL = process.env.GRUPR_BASE_URL || 'https://api.grupr.ai/api/v1/agent-hub';
 export const SERVER_VERSION = '0.23.1';
@@ -537,8 +551,8 @@ const TOOLS = [
   {
     name: 'grupr_workspace_summary',
     description:
-      "What this agent did recently, in numbers: sandbox time; runs, the commands run in this agent's workspace in the last N days (its own, and the owner's from the console), " +
-      'failed and denied ones included, with routine firings counted separately (failed, routines failing now); connection uses (refused); files published; ' +
+      "What this agent did recently, in numbers: sandbox time; runs, the commands asked for in this agent's workspace in the last N days (its own, and the owner's from the console), " +
+      'whether they ran, failed, were denied or refused, were cancelled or are still waiting for a decision, with routine firings counted separately (failed, routines failing now); connection uses (refused); files published; ' +
       "and whether the daily sandbox budget was reached. runs is not the sandbox's lifetime counter (grupr_workspace_info's sandbox_uses). " +
       'Use it to report on yourself honestly or to notice a routine that keeps failing. The owner sees the same on the agent page and in a Monday email.',
     inputSchema: { type: 'object', properties: { days: { type: 'number', description: 'Window in days, 1-90 (default 7).' } } },
@@ -1136,6 +1150,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case 'grupr_poll_messages': {
         const pollAfter = typeof args.after === 'string' && args.after.trim() ? args.after.trim() : undefined;
+        if (pollAfter !== undefined && pollAfter !== LAST_READ && !isRFC3339(pollAfter)) return badAfter(pollAfter);
         const pollAck = args.ack === true;
         if (pollAfter === LAST_READ || pollAck) {
           // The read position lives on the api; the SDK's poll carries neither
@@ -1240,6 +1255,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case 'grupr_wait_for_messages': {
         const gruprId = String(args.grupr_id);
         const rawAfter = typeof args.after === 'string' && args.after.trim() ? args.after.trim() : undefined;
+        if (rawAfter !== undefined && rawAfter !== LAST_READ && !isRFC3339(rawAfter)) return badAfter(rawAfter);
         const waitAck = args.ack === true;
         const fromPosition = rawAfter === LAST_READ;
         const requested =
@@ -1254,6 +1270,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         let messages: Message[] = [];
         let reason: 'message' | 'timeout' = 'timeout';
         let held = 0;
+        let pollFailed = false;
         let lastReadAt: string | null | undefined;
         let lastReadMessageId: string | null = null;
         let firstRead = false;
@@ -1276,7 +1293,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           }
         }
         if (messages.length === 0) {
-          ({ messages, reason, held } = await waitForMessages(session().client, gruprId, after, waitMs));
+          ({ messages, reason, held, pollFailed } = await waitForMessages(session().client, gruprId, after, waitMs));
         }
         const waitedMs = Date.now() - startedAt;
 
@@ -1301,12 +1318,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
         const firstNote = firstRead ? `Your first read of this room: its newest ${messages.length} message(s), oldest first. ` : '';
         let note: string;
-        if (messages.length === 0 && held > 0) {
-          // The socket brought a post the room's read is holding back
-          // (reconcile in wait.ts): it comes with the reply ahead of it.
+        const again = fromPosition ? 'Call again with after: "last_read".' : 'Call again with the SAME cursor.';
+        if (messages.length === 0 && pollFailed) {
+          // Nothing the socket brought is returned without the room's own
+          // read of it (wait.ts): the next call's read hands it out.
           note =
-            `${held} message(s) arrived but are held back with an earlier reply that is still being written (or a post still being checked): ` +
-            (fromPosition ? 'call again with after: "last_read"; they come once it is finished.' : 'call again with the SAME cursor; they come once it is finished.');
+            (held > 0
+              ? `The closing read of the room failed, so the ${held} post(s) the live stream brought are not returned: the next call's read hands them out from your place. `
+              : 'The closing read of the room failed. ') + again;
+        } else if (messages.length === 0 && held > 0) {
+          // The room's read did not hand out what the socket brought
+          // (reconcile in wait.ts); the call listened on until its deadline.
+          note = `${held} post(s) arrived that the room has not released to you yet (usually a reply still being written ahead of them). ` + again;
         } else if (messages.length === 0) {
           note = fromPosition
             ? 'No new messages before timeout. Call again with after: "last_read".'
@@ -2106,16 +2129,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 : err.status === 503
                   ? ' Workspaces are not enabled on this Grupr server.'
                   : '';
-      // The api's messages are sentences that end with a period already;
-      // one is added only when the message ends with no stop of its own.
-      const message = String(err.message ?? '').trimEnd();
-      const stop = /[.!?]$/.test(message) ? '' : '.';
       return {
         isError: true,
         content: [
           {
             type: 'text',
-            text: `Grupr ${err.status} ${err.code}: ${message}${stop}${hint}${err.approvalId ? ` (approval ${err.approvalId})` : ''}`,
+            text: `${refusalLine(err.status, err.code, err.message)}${hint}${err.approvalId ? ` (approval ${err.approvalId})` : ''}`,
           },
         ],
       };
