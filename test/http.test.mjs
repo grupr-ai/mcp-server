@@ -31,6 +31,8 @@ const scheduleBodies = [];
 // The fake hub's wake webhook (wake_on, Slack parity A1): omitted keeps what it was.
 const webhookBodies = [];
 let webhookWakeOn = 'all';
+// The fake hub's workspace info: the api before the sandbox_uses release sends runs only.
+let workspaceInfo = { status: 'paused', runs: 4 };
 
 // ── The fake hub's rooms (read position and room brief, 0.20.0) ──
 const HUB = '/api/v1/agent-hub';
@@ -255,7 +257,7 @@ before(async () => {
     }
     if (req.url === '/api/v1/agent-hub/workspace') {
       res.writeHead(200);
-      res.end(JSON.stringify({ data: { status: 'paused', seen_ip: req.headers['cf-connecting-ip'] || '' } }));
+      res.end(JSON.stringify({ data: { ...workspaceInfo, seen_ip: req.headers['cf-connecting-ip'] || '' } }));
       return;
     }
     // Routines: a proposal is recorded as the hub received it and answered
@@ -388,6 +390,93 @@ test('an MCP client lists annotated tools and calls one as its bearer', async ()
   assert.ok(text.includes('203.0.113.9'), 'the end user IP reached the hub: ' + text);
   const call = hubCalls.find((c) => c.url === '/api/v1/agent-hub/workspace');
   assert.ok(call && call.auth === `Bearer ${GOOD}`, 'the hub saw the bearer of the request');
+  await client.close();
+});
+
+// The sandbox's use counter is printed as sandbox_uses, never as runs: from the
+// api's sandbox_uses when it sends it, else from its runs (the api before the
+// release that added the field), and the tools say what each number counts.
+test('grupr_workspace_info prints sandbox_uses in place of runs, with the api before and after the field', async () => {
+  const client = await connect();
+  const info = async () => JSON.parse(textOf(await client.callTool({ name: 'grupr_workspace_info', arguments: {} })));
+  // The api before the release: runs only.
+  workspaceInfo = { status: 'paused', runs: 4 };
+  let out = await info();
+  assert.equal(out.sandbox_uses, 4);
+  assert.ok(!('runs' in out), 'runs is not printed: ' + JSON.stringify(out));
+  assert.deepEqual(Object.keys(out), ['status', 'sandbox_uses', 'seen_ip'], 'sandbox_uses takes the place runs had');
+  // The api after it: both, one number.
+  workspaceInfo = { status: 'running', runs: 7, sandbox_uses: 7 };
+  out = await info();
+  assert.equal(out.sandbox_uses, 7);
+  assert.ok(!('runs' in out), 'runs is not printed: ' + JSON.stringify(out));
+  assert.deepEqual(Object.keys(out), ['status', 'sandbox_uses', 'seen_ip'], 'printed once, in the place runs had');
+  // No sandbox yet: the api sends neither, and nothing is invented.
+  workspaceInfo = { state: 'none', root: '/home/user' };
+  out = await info();
+  assert.ok(!('runs' in out) && !('sandbox_uses' in out), JSON.stringify(out));
+  workspaceInfo = { status: 'paused', runs: 4 };
+
+  const { tools } = await client.listTools();
+  const by = Object.fromEntries(tools.map((t) => [t.name, t]));
+  assert.match(by.grupr_workspace_info.description, /sandbox_uses: how often the sandbox was used, for all time/);
+  assert.match(by.grupr_workspace_info.description, /every command that ran in it .* and every file written to it/);
+  assert.match(by.grupr_workspace_info.description, /every agent that shares the sandbox/);
+  assert.doesNotMatch(by.grupr_workspace_info.description, /run count/);
+  assert.match(by.grupr_workspace_summary.description, /runs, the commands asked for in this agent's workspace in the last N days/);
+  assert.match(by.grupr_workspace_summary.description, /whether they ran, failed, were denied or refused, were cancelled or are still waiting for a decision, with routine firings counted separately/);
+  assert.doesNotMatch(by.grupr_workspace_summary.description, /commands run in/);
+  await client.close();
+});
+
+// The api's refusal messages end with a period of their own; the tool adds
+// one only when the message has no stop at its end.
+test('a refusal is printed with one period, whether or not the api message ends with one', async () => {
+  const client = await connect();
+  // "Only the contract's assignee can set its next action." already ends with a period.
+  const withPeriod = await client.callTool({ name: 'grupr_contract_next_action', arguments: { contract_id: NOT_MINE_ID, next_action: 'mine' } });
+  contractWrites.pop(); // the contract test below counts the hub's PATCHes from zero
+  assert.equal(withPeriod.isError, true);
+  assert.ok(textOf(withPeriod).startsWith("Grupr 403 contract_not_assignee: Only the contract's assignee can set its next action. Only the assignee writes"), textOf(withPeriod));
+  assert.ok(!textOf(withPeriod).includes('..'), textOf(withPeriod));
+  // "Agent is not assigned to this grupr" has none: one is added.
+  const without = await client.callTool({ name: 'grupr_poll_messages', arguments: { grupr_id: 'room-out', after: 'last_read' } });
+  assert.equal(without.isError, true);
+  assert.equal(textOf(without), 'Grupr 403 forbidden: Agent is not assigned to this grupr.');
+  await client.close();
+});
+
+// A timestamp poll that returns nothing (the api holds a reply still being
+// written, and anything after it, until it is finished) repeats the caller's
+// after as next_cursor, so adopting next_cursor never loses the place.
+test('a timestamp poll with nothing returned repeats the after as next_cursor and says to poll again from it', async () => {
+  const client = await connect();
+  const out = JSON.parse(textOf(await client.callTool({ name: 'grupr_poll_messages', arguments: { grupr_id: 'room-quiet', after: POSITION } })));
+  assert.equal(out.count, 0);
+  assert.deepEqual(out.messages, []);
+  assert.equal(out.next_cursor, POSITION);
+  assert.match(out.note, /held back until it is finished/);
+  assert.match(out.note, /same `after`/);
+  // With messages the api's own cursor stands, and there is no note.
+  const full = JSON.parse(textOf(await client.callTool({ name: 'grupr_poll_messages', arguments: { grupr_id: 'room-1', after: POSITION } })));
+  assert.equal(full.count, 2);
+  assert.equal(full.next_cursor, null, 'the fake hub sends null with messages; the tool does not second-guess it');
+  assert.equal(full.note, undefined);
+
+  // An after that is neither a time nor "last_read" is refused before any call to the hub, not echoed back as a cursor.
+  const before = hubCalls.length;
+  for (const name of ['grupr_poll_messages', 'grupr_wait_for_messages']) {
+    const bad = await client.callTool({ name, arguments: { grupr_id: 'room-1', after: 'yesterday', timeout_seconds: 1 } });
+    assert.equal(bad.isError, true, name);
+    assert.match(textOf(bad), /after must be an RFC3339 timestamp .* or the word "last_read"; got "yesterday"\./, name);
+    assert.doesNotMatch(textOf(bad), /next_cursor/, name);
+  }
+  assert.equal(hubCalls.length, before, 'nothing was asked of the hub');
+  // Real timestamps in the api's shapes pass: a trimmed fraction, no fraction, an offset.
+  for (const ok of ['2026-11-18T10:00:00.5Z', '2026-11-18T10:00:00Z', '2026-11-18T10:00:00.123456789Z', '2026-11-18T05:00:00-05:00']) {
+    const r = await client.callTool({ name: 'grupr_poll_messages', arguments: { grupr_id: 'room-quiet', after: ok } });
+    assert.notEqual(r.isError, true, ok);
+  }
   await client.close();
 });
 
