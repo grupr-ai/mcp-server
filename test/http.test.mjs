@@ -391,6 +391,18 @@ test('an MCP client lists annotated tools and calls one as its bearer', async ()
   await client.close();
 });
 
+// The poll promises handoffs; the wait says they come from its closing read
+// (when that read fails it returns the live stream's copies, without them).
+test('the poll and the wait describe hand-offs as each delivers them', async () => {
+  const client = await connect();
+  const { tools } = await client.listTools();
+  const by = Object.fromEntries(tools.map((t) => [t.name, t]));
+  assert.match(by.grupr_poll_messages.description, /carries handoffs: \[\{agent_id, message_id, chain_root_id, state\}\] \(state "open" until it is answered\)\. /);
+  assert.match(by.grupr_wait_for_messages.description, /closing read of the room that ends the wait delivered it/);
+  assert.match(by.grupr_wait_for_messages.description, /without handoffs/);
+  await client.close();
+});
+
 // ── Read position and room brief (0.20.0) ──
 
 test('the two new tools are listed with honest annotations, and poll and wait are no longer read-only', async () => {

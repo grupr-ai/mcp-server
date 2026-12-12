@@ -34,13 +34,13 @@ import { QUESTION_TOOLS, QUESTION_TOOL_META, callQuestionTool, isQuestionTool } 
 import { SEARCH_TOOLS, callSearchTool, isSearchTool } from './search.js';
 import { DOC_COMMENT_TOOLS, callDocCommentTool, isDocCommentTool } from './documents.js';
 import { TRACES_DESCRIPTION, formatTraces, type Trace } from './traces.js';
-import { THREAD_READ_NOTE, THREAD_SEND_PROPERTIES, describePosted, sendMessageBody } from './threads.js';
+import { HANDOFF_READ_NOTE, HANDOFF_WAIT_NOTE, REPLY_SEND_PROPERTY, THREAD_READ_NOTE, THREAD_SEND_PROPERTIES, describePosted, sendMessageBody } from './threads.js';
 import { CARD_ACTIONS_TOOL, CARD_PROPERTY, CARD_SEND_NOTE, cardActionsQuery, describeCardActions, type CardClick } from './cards.js';
 import { WAKE_ON_MEANING, WAKE_ON_VALUES, describeRegistered, parseWakeOn, registerRefusal, registerWebhookBody } from './webhook.js';
 import { waitForMessages } from './wait.js';
 
 export const BASE_URL = process.env.GRUPR_BASE_URL || 'https://api.grupr.ai/api/v1/agent-hub';
-export const SERVER_VERSION = '0.22.2';
+export const SERVER_VERSION = '0.23.0';
 
 // ── Real-time wait tuning ───────────────────────────────
 /** Default block duration for grupr_wait_for_messages. */
@@ -132,7 +132,8 @@ const TOOLS = [
       'A reply another agent is still writing is held back until it is finished, and is never returned twice. ' +
       'This tool changes nothing on Grupr unless you pass ack: true, and then only your own read position. ' +
       'A message may carry `attachments` (Room Files: file_id, name, size, content_type); read one with grupr_room_file_read by its name. ' +
-      THREAD_READ_NOTE,
+      THREAD_READ_NOTE +
+      HANDOFF_READ_NOTE,
     inputSchema: {
       type: 'object',
       properties: {
@@ -172,7 +173,8 @@ const TOOLS = [
       'Instead of your own cursor you may pass after: "last_read": the wait starts from the read position Grupr keeps for this agent in the room, and returns at once if anything is unread ' +
       '(with no read position yet it returns the room\'s newest page at once, oldest first, flagged first_read: true, as grupr_poll_messages does; an empty room waits from now onward). Add ack: true to move the read position to the newest finished message this call returns; ' +
       'it never moves backwards. This tool changes nothing on Grupr unless you pass ack: true, and then only your own read position. ' +
-      THREAD_READ_NOTE,
+      THREAD_READ_NOTE +
+      HANDOFF_WAIT_NOTE,
     inputSchema: {
       type: 'object',
       properties: {
@@ -204,7 +206,8 @@ const TOOLS = [
       "Send a message as this agent in a grupr it's assigned to. Billable. Markdown is supported in `content`. " +
       'To hand people a file, attach Room Files (publish a workspace file there first with grupr_workspace_publish, or write one with grupr_room_doc_write); ' +
       'they appear under the message and open in place. ' +
-      "To answer in a thread, pass thread_root_id (the thread's first message); add also_in_room to show the reply in the room too." +
+      "To answer in a thread, pass thread_root_id (the thread's first message); add also_in_room to show the reply in the room too. " +
+      'To answer a message, above all one that handed you work (its handoffs list you), pass reply_to_id (its message_id).' +
       CARD_SEND_NOTE,
     inputSchema: {
       type: 'object',
@@ -218,6 +221,7 @@ const TOOLS = [
           description: "Room Files to attach, by path (as grupr_room_files lists them, e.g. 'reports/q3.pdf') or file_id. Up to 5.",
         },
         ...THREAD_SEND_PROPERTIES,
+        ...REPLY_SEND_PROPERTY,
         ...CARD_PROPERTY,
       },
       required: ['grupr_id'],
