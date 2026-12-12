@@ -1214,7 +1214,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           emptyTimestampPoll
             ? {
                 note:
-                  'Nothing after this cursor yet. A reply another agent is still writing, and anything posted after it, is held back until it is finished: ' +
+                  'Nothing after this cursor yet. If another agent is still writing a reply, it and anything posted after it are held back until it is finished: ' +
                   'poll again with the same `after` (next_cursor repeats it).',
               }
             : {};
