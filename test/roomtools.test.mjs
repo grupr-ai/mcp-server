@@ -198,7 +198,7 @@ test('a failure while waiting ends the wait with the request pending; the first 
   assert.equal(calls.length, 2);
   assert.equal(res.content[0].text, pendingSentence('grupr_create_room'));
 
-  // Over the api's rate limit while waiting (60 a minute per agent): stop, and say the owner has been asked.
+  // Over the api's rate limit while waiting (120 a minute per agent): stop, and say the owner has been asked.
   const limited = Object.assign(new Error('Too many requests; retry after 12s'), { status: 429, code: 'rate_limited' });
   const busy = fakeHub([pending(), pending(), limited, created]);
   const held = await drive(t, callRoomTool('grupr_create_room', { name: 'Launch plan' }, busy.hubJSON));
@@ -241,11 +241,20 @@ test('every settled status reads as a next step', () => {
   const cases = [
     [{ status: 'denied' }, /^Your owner declined this request\. Asking again with the same arguments returns the same answer for 24 hours\.$/],
     [{ status: 'expired' }, /The request expired; call again to ask once more\.$/],
+    // Failed after the owner's yes, or a standing rule's: stands for 24 hours, with its reason.
     [
-      { status: 'failed', reason: 'The room is no longer one this agent can add members to.' },
-      /^The request did not go through: The room is no longer one this agent can add members to\. Calling again with the same arguments makes a new request\.$/,
+      { status: 'failed', approval_id: 'ap-1', reason: 'This room has too many active invite links.' },
+      /^The request was approved but did not go through: This room has too many active invite links\. Asking again with the same arguments returns the same answer for 24 hours\.$/,
     ],
-    [{ status: 'failed', reason: null, message: 'The request could not be put to your owner.' }, /^The request did not go through: The request could not be put to your owner\./],
+    [
+      { status: 'failed', auto_approved: true, reason: 'The room is no longer one this agent can add members to.' },
+      /^The request was approved but did not go through: The room is no longer one this agent can add members to\. Asking again with the same arguments returns the same answer for 24 hours\.$/,
+    ],
+    // Failed before any card was raised: gives way to a new request.
+    [
+      { status: 'failed', approval_id: null, auto_approved: false, reason: 'The approval card could not be raised.' },
+      /^The request did not go through: The approval card could not be raised\. Calling again with the same arguments asks once more\.$/,
+    ],
     [{ status: 'done', action: 'seat_built_in', room, agent: { handle: 'dot' } }, /^Seated @dot in "Ops"/],
     [{ status: 'done', action: 'seat_agent', room, agent: { handle: 'scout' }, already_in_room: true }, /^@scout was already in "Ops"/],
     [{ status: 'done', action: 'agent_link', room, agent: { handle: 'pixel' }, already_in_room: true }, /^@pixel is already in "Ops"/],

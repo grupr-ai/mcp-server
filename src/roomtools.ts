@@ -185,8 +185,11 @@ export function pendingSentence(tool: string): string {
  * api's whole answer, and never the api's message where it names an
  * idempotency_key the agent does not have).
  *
- * A denied request stands for 24 hours: the same arguments return it. An
- * expired or failed one gives way: the same arguments make a new request.
+ * A denied request stands for 24 hours: the same arguments return it. So
+ * does one that failed after a card was raised or a standing rule approved
+ * it (it carries approval_id or auto_approved), with its reason. An expired
+ * request, or one that failed before any card was raised, gives way: the
+ * same arguments make a new request.
  */
 export function describeRoomRequest(tool: string, r: RoomRequest, member = ''): string {
   const room = roomLabel(r.room);
@@ -200,7 +203,11 @@ export function describeRoomRequest(tool: string, r: RoomRequest, member = ''): 
       return 'Your owner did not decide in time. The request expired; call again to ask once more.';
     case 'failed': {
       const why = (r.reason || r.message || 'Grupr could not carry it out.').trim();
-      return `The request did not go through: ${why}${/[.!?]$/.test(why) ? '' : '.'} Calling again with the same arguments makes a new request.`;
+      const stop = /[.!?]$/.test(why) ? '' : '.';
+      if (r.approval_id || r.auto_approved) {
+        return `The request was approved but did not go through: ${why}${stop} Asking again with the same arguments returns the same answer for 24 hours.`;
+      }
+      return `The request did not go through: ${why}${stop} Calling again with the same arguments asks once more.`;
     }
     case 'done':
       break;
@@ -299,8 +306,8 @@ async function ask(path: string, body: Record<string, unknown>, hubJSON: HubJSON
 /**
  * Sends the request, then, while it is pending, sends it again with the same
  * key every ROOM_POLL_MS until ROOM_WAIT_MS have passed since the first send:
- * at most 10 sends, 12 a minute (the api allows each agent 60 a minute across
- * both routes). The first refusal propagates; any failure while waiting (a
+ * at most 10 sends, 12 a minute (the api allows each agent 120 a minute
+ * across both routes). The first refusal propagates; any failure while waiting (a
  * 429 among them) ends the wait with the request still pending, and calling
  * again reads it.
  */
