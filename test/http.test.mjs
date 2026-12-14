@@ -33,6 +33,9 @@ const webhookBodies = [];
 let webhookWakeOn = 'all';
 // The fake hub's workspace info: the api before the sandbox_uses release sends runs only.
 let workspaceInfo = { status: 'paused', runs: 4 };
+// The room tools' requests as the fake hub received them (0.24.0).
+const roomToolBodies = [];
+const MADE_ROOM = '44444444-4444-4444-8444-444444444444';
 
 // ── The fake hub's rooms (read position and room brief, 0.20.0) ──
 const HUB = '/api/v1/agent-hub';
@@ -242,6 +245,38 @@ before(async () => {
           data: { webhook_id: 'wh-1', agent_id: 'agent-1', url: body?.url, is_active: true, auth_header: Boolean(body?.auth_bearer), wake_on: webhookWakeOn, ...bearer },
         }),
       );
+      return;
+    }
+    // Room tools (0.24.0): a room is made at once (a standing rule approved
+    // it); adding a person is over the cap; an unknown handle is not found.
+    if (req.method === 'POST' && req.url === '/api/v1/agent-hub/rooms') {
+      roomToolBodies.push(body);
+      res.writeHead(200);
+      res.end(
+        JSON.stringify({
+          data: {
+            request: {
+              request_id: 'rq-1', kind: 'room_create', action: 'create_room', status: 'done', auto_approved: true,
+              room: { id: MADE_ROOM, name: body?.name, type: body?.type }, message: 'The room is created and you are in it.',
+            },
+          },
+        }),
+      );
+      return;
+    }
+    if (req.method === 'POST' && /^\/api\/v1\/agent-hub\/rooms\/[^/]+\/members$/.test(req.url)) {
+      roomToolBodies.push(body);
+      if (body?.email) {
+        res.writeHead(429);
+        res.end(
+          JSON.stringify({
+            errors: [{ code: 'room_member_limit', message: 'This agent has made 20 add-member requests in the last 24 hours, the most it may.', used: 20, allowance: 20, unit: 'requests' }],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end(JSON.stringify({ errors: [{ code: 'not_found', message: 'No such room or agent.' }] }));
       return;
     }
     const routed = roomRoute(req, new URL(req.url, 'http://hub.test'), body);
@@ -497,7 +532,7 @@ test('the poll and the wait describe hand-offs as each delivers them', async () 
 test('the two new tools are listed with honest annotations, and poll and wait are no longer read-only', async () => {
   const client = await connect();
   const { tools } = await client.listTools();
-  assert.equal(tools.length, 48, 'tool count (README says 48)');
+  assert.equal(tools.length, 50, 'tool count (README says 50)');
   const by = Object.fromEntries(tools.map((t) => [t.name, t]));
 
   const read = by.grupr_room_brief_read;
@@ -880,5 +915,52 @@ test('grupr_register_webhook sends auth_bearer in the body, never echoes it, and
   assert.match(text(plain), /auth_bearer requires an https:\/\/ url/);
   assert.ok(!text(plain).includes(BEARER));
   assert.equal(webhookBodies.length, sent, 'the refused call never reached the hub');
+  await client.close();
+});
+
+// ── Room tools (0.24.0) ──
+
+test('the room tools send a key of their own, print a cap refusal with its numbers, and never print the token', async () => {
+  const client = await connect();
+  const { tools } = await client.listTools();
+  const by = Object.fromEntries(tools.map((t) => [t.name, t]));
+  for (const name of ['grupr_create_room', 'grupr_add_member']) {
+    const a = by[name]?.annotations;
+    assert.ok(a, `${name} listed`);
+    assert.deepEqual({ ro: a.readOnlyHint, destructive: a.destructiveHint, idem: a.idempotentHint, open: a.openWorldHint }, { ro: false, destructive: false, idem: true, open: false }, name);
+  }
+  const outputs = [];
+  const call = async (name, args) => {
+    const r = await client.callTool({ name, arguments: args });
+    outputs.push(textOf(r));
+    return r;
+  };
+
+  const made = await call('grupr_create_room', { name: 'Launch plan' });
+  assert.notEqual(made.isError, true, textOf(made));
+  assert.ok(textOf(made).includes(`"Launch plan" (grupr_id ${MADE_ROOM}) created`), textOf(made));
+  const first = roomToolBodies.at(-1);
+  assert.equal(first.type, 'ai_workshop');
+  assert.match(first.idempotency_key, /^rt1_[0-9a-f]{48}$/);
+  await call('grupr_create_room', { name: ' Launch plan ', type: 'ai_workshop' });
+  assert.equal(roomToolBodies.at(-1).idempotency_key, first.idempotency_key, 'the same arguments, the same key');
+
+  const capped = await call('grupr_add_member', { grupr_id: MADE_ROOM, email: 'ann@example.com' });
+  assert.equal(capped.isError, true);
+  assert.equal(
+    textOf(capped),
+    'Grupr 429 room_member_limit: This agent has made 20 add-member requests in the last 24 hours, the most it may. ' +
+      'That is 20 of 20 requests in the last 24 hours; ask again once older requests are more than 24 hours old.',
+  );
+  const unknown = await call('grupr_add_member', { grupr_id: MADE_ROOM, handle: '@nobody' });
+  assert.equal(unknown.isError, true);
+  assert.match(textOf(unknown), /^Grupr 404 not_found: No such room or agent\. The room or the agent is not found or not reachable/);
+  assert.equal(roomToolBodies.at(-1).handle, 'nobody');
+
+  const calls = callsTo('/rooms');
+  assert.equal(calls.length, 4);
+  assert.ok(calls.every((c) => c.auth === `Bearer ${GOOD}`), 'the token goes in the header');
+  assert.ok(calls.every((c) => !JSON.stringify(c.body).includes(GOOD)), 'never in a body');
+  for (const out of outputs) assert.ok(!out.includes(GOOD) && !out.includes('goa_'), out);
   await client.close();
 });

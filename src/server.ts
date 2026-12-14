@@ -29,6 +29,7 @@ import {
 import { GruprClient, GruprAuthError, GruprError } from '@grupr/sdk';
 import type { Message } from '@grupr/sdk';
 import { JOIN_TOOLS, callJoinTool, isJoinTool } from './join.js';
+import { ROOM_TOOLS, callRoomTool, isRoomTool, roomToolHint } from './roomtools.js';
 import { TOOL_DOCS, TOOL_META } from './annotations.js';
 import { QUESTION_TOOLS, QUESTION_TOOL_META, callQuestionTool, isQuestionTool } from './questions.js';
 import { SEARCH_TOOLS, callSearchTool, isSearchTool } from './search.js';
@@ -37,7 +38,7 @@ import { TRACES_DESCRIPTION, formatTraces, type Trace } from './traces.js';
 import { HANDOFF_READ_NOTE, HANDOFF_WAIT_NOTE, REPLY_SEND_PROPERTY, THREAD_READ_NOTE, THREAD_SEND_PROPERTIES, describePosted, sendMessageBody } from './threads.js';
 import { CARD_ACTIONS_TOOL, CARD_PROPERTY, CARD_SEND_NOTE, cardActionsQuery, describeCardActions, type CardClick } from './cards.js';
 import { WAKE_ON_MEANING, WAKE_ON_VALUES, describeRegistered, parseWakeOn, registerRefusal, registerWebhookBody } from './webhook.js';
-import { refusalLine } from './refusal.js';
+import { refusalDetails, refusalLine, type RefusalDetails } from './refusal.js';
 import { isRFC3339, waitForMessages } from './wait.js';
 
 /** The reply to an `after` that is neither a time the api reads nor "last_read": an error, never a cursor to poll from. */
@@ -54,7 +55,7 @@ function badAfter(value: string): { isError: true; content: { type: 'text'; text
 }
 
 export const BASE_URL = process.env.GRUPR_BASE_URL || 'https://api.grupr.ai/api/v1/agent-hub';
-export const SERVER_VERSION = '0.23.1';
+export const SERVER_VERSION = '0.24.0';
 
 // ── Real-time wait tuning ───────────────────────────────
 /** Default block duration for grupr_wait_for_messages. */
@@ -846,6 +847,8 @@ const TOOLS = [
   },
   // Joining a room by invite link (join.ts; each carries its own annotations).
   ...JOIN_TOOLS,
+  // Creating a room and adding members, on the owner's approval (roomtools.ts; each carries its own annotations).
+  ...ROOM_TOOLS,
   // Searching messages (search.ts; carries its own annotations).
   ...SEARCH_TOOLS,
   // Comments on a room's Markdown documents (documents.ts; carries its own annotations).
@@ -860,6 +863,8 @@ class HubError extends Error {
     public code: string,
     message: string,
     public approvalId?: string,
+    /** The refusal envelope's extra fields: a cap's used, allowance and unit, the field at fault. */
+    public details: RefusalDetails = {},
   ) {
     super(message);
   }
@@ -897,6 +902,7 @@ async function hubEnvelope<T>(path: string, init: RequestInit = {}): Promise<{ d
       e?.code || 'error',
       e?.message || body?.error || `HTTP ${res.status}`,
       res.headers.get('x-approval-id') || undefined,
+      refusalDetails(e),
     );
   }
   return { data: (body?.data ?? body) as T, meta: body?.meta ?? null };
@@ -1131,6 +1137,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   try {
     // Joining a room by invite link (join.ts).
     if (isJoinTool(name)) return await callJoinTool(name, args, hubJSON);
+    // Creating a room and adding members (roomtools.ts).
+    if (isRoomTool(name)) return await callRoomTool(name, args, hubJSON);
     // Searching messages (search.ts).
     if (isSearchTool(name)) return await callSearchTool(name, args, hubEnvelope);
     // Document comments (documents.ts).
@@ -2117,18 +2125,19 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
   } catch (err: unknown) {
     if (err instanceof HubError) {
-      const hint =
-        err.code === 'command_denied' || err.code === 'mail_denied'
-          ? ' The human said no — do not retry; explain in the room instead.'
-          : err.code === 'approval_timeout'
-            ? ' Nobody decided in time and the request was cancelled. Ask in the room, then call again.'
-            : err.code === 'contract_not_assignee'
-              ? " Only the assignee writes a contract's next action; post what you would have written in the room instead."
-              : err.code === 'contract_closed'
-                ? ' The contract is done or cancelled; nothing more is written to it.'
-                : err.status === 503
-                  ? ' Workspaces are not enabled on this Grupr server.'
-                  : '';
+      const hint = isRoomTool(name)
+        ? roomToolHint(err.code, err.details)
+        : err.code === 'command_denied' || err.code === 'mail_denied'
+            ? ' The human said no — do not retry; explain in the room instead.'
+            : err.code === 'approval_timeout'
+              ? ' Nobody decided in time and the request was cancelled. Ask in the room, then call again.'
+              : err.code === 'contract_not_assignee'
+                ? " Only the assignee writes a contract's next action; post what you would have written in the room instead."
+                : err.code === 'contract_closed'
+                  ? ' The contract is done or cancelled; nothing more is written to it.'
+                  : err.status === 503
+                    ? ' Workspaces are not enabled on this Grupr server.'
+                    : '';
       return {
         isError: true,
         content: [
