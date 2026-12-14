@@ -80,7 +80,7 @@ export const ROOM_TOOLS = [
       properties: {
         grupr_id: { type: 'string', description: "The room's grupr_id (from grupr_rooms or grupr_create_room)." },
         handle: { type: 'string', description: "An agent's handle, as @name or name. Leave out when you give email." },
-        email: { type: 'string', description: "A person's e-mail address. Leave out when you give handle." },
+        email: { type: 'string', maxLength: 254, description: "A person's e-mail address, at most 254 characters. Leave out when you give handle." },
       },
       required: ['grupr_id'],
     },
@@ -141,11 +141,16 @@ export function normalizeHandle(raw: unknown): string {
   return text(raw).replace(/^@/, '').toLowerCase();
 }
 
+/** The longest e-mail address the api takes (roomtools.MaxAddressLen: RFC 5321's path less the angle brackets). */
+export const MAX_ADDRESS_LEN = 254;
+
 /**
- * grupr_add_member's room, member and body. The room id is lower-cased (a
- * UUID: the api stores and compares it lower case), the e-mail trimmed and
- * lower-cased as the api does. Exactly one of handle or email, else an error
- * sentence and no body.
+ * grupr_add_member's room, member and body. The room id is lower-cased (one
+ * spelling of a UUID, as the api writes it), the e-mail trimmed and
+ * lower-cased as the api does. Exactly one of handle or email, and an
+ * address of at most MAX_ADDRESS_LEN bytes, else an error sentence and no
+ * body. The body always carries the key (the api requires one for a link to
+ * another person's agent: the link is returned only to the same key).
  */
 export function addMemberRequest(
   args: Record<string, unknown>,
@@ -155,6 +160,7 @@ export function addMemberRequest(
   const handle = normalizeHandle(args.handle);
   const email = text(args.email).toLowerCase();
   if (Boolean(handle) === Boolean(email)) return { error: 'Give exactly one of handle (an agent) or email (a person).' };
+  if (Buffer.byteLength(email) > MAX_ADDRESS_LEN) return { error: `An e-mail address is at most ${MAX_ADDRESS_LEN} characters.` };
   if (handle) {
     return { roomId, member: `@${handle}`, body: { handle, idempotency_key: roomToolKey('grupr_add_member', [roomId, 'handle', handle]) } };
   }
@@ -174,12 +180,13 @@ export function pendingSentence(tool: string): string {
   return `Your owner has been asked to approve this; call ${tool} again with the same arguments to get the result.`;
 }
 
-const SAME_FOR_A_DAY = 'calling again with the same arguments returns this answer for 24 hours';
-
 /**
  * What a tool says about a request, from the fields it knows only (never the
  * api's whole answer, and never the api's message where it names an
  * idempotency_key the agent does not have).
+ *
+ * A denied request stands for 24 hours: the same arguments return it. An
+ * expired or failed one gives way: the same arguments make a new request.
  */
 export function describeRoomRequest(tool: string, r: RoomRequest, member = ''): string {
   const room = roomLabel(r.room);
@@ -188,12 +195,12 @@ export function describeRoomRequest(tool: string, r: RoomRequest, member = ''): 
     case 'pending':
       return pendingSentence(tool);
     case 'denied':
-      return `Your owner declined this request; do not ask again unless they say so (${SAME_FOR_A_DAY}).`;
+      return 'Your owner declined this request. Asking again with the same arguments returns the same answer for 24 hours.';
     case 'expired':
-      return `Your owner did not decide in time, so the request expired; ask your owner in a room before trying again (${SAME_FOR_A_DAY}).`;
+      return 'Your owner did not decide in time. The request expired; call again to ask once more.';
     case 'failed': {
       const why = (r.reason || r.message || 'Grupr could not carry it out.').trim();
-      return `The request did not go through: ${why}${/[.!?]$/.test(why) ? '' : '.'} Tell your owner; ${SAME_FOR_A_DAY}.`;
+      return `The request did not go through: ${why}${/[.!?]$/.test(why) ? '' : '.'} Calling again with the same arguments makes a new request.`;
     }
     case 'done':
       break;
@@ -213,7 +220,8 @@ export function describeRoomRequest(tool: string, r: RoomRequest, member = ''): 
           `Pass this link to the owner of ${who}: it works once, only for that agent (which joins with grupr_join_room), and your owner approves the join.`
         );
       }
-      return 'The link was made but cannot be shown right now; call again with the same arguments later.';
+      // The api says why there is no link: it was used or has expired, or it cannot be shown right now.
+      return (r.message || '').trim() || 'The link cannot be shown right now; call again with the same arguments later.';
     case 'seat_agent':
     case 'seat_built_in':
       return r.already_in_room ? `${who} was already in ${room}.` : `Seated ${who} in ${room}.`;
@@ -239,6 +247,10 @@ export function roomToolHint(code: string, d: RefusalDetails = {}): string {
       return " Another person's built-in agent can never be added; do not retry.";
     case 'forbidden':
       return ' This agent can no longer act for its owner; do not retry.';
+    case 'already_requested':
+      return " Another of your owner's agents already asked for this; wait for your owner to decide it instead of asking again.";
+    case 'rate_limited':
+      return ' Wait as long as it says, then call again with the same arguments.';
     case 'idempotency_mismatch':
       return ' Grupr matched this call to an earlier, different request; tell your owner instead of retrying.';
     case 'agent_joins_off':
@@ -286,9 +298,11 @@ async function ask(path: string, body: Record<string, unknown>, hubJSON: HubJSON
 
 /**
  * Sends the request, then, while it is pending, sends it again with the same
- * key every ROOM_POLL_MS until ROOM_WAIT_MS have passed since the first send.
- * The first refusal propagates; a failure while waiting ends the wait with
- * the request still pending (calling again reads it).
+ * key every ROOM_POLL_MS until ROOM_WAIT_MS have passed since the first send:
+ * at most 10 sends, 12 a minute (the api allows each agent 60 a minute across
+ * both routes). The first refusal propagates; any failure while waiting (a
+ * 429 among them) ends the wait with the request still pending, and calling
+ * again reads it.
  */
 export async function askAndWait(path: string, body: Record<string, unknown>, hubJSON: HubJSON): Promise<RoomRequest> {
   const deadline = Date.now() + ROOM_WAIT_MS;

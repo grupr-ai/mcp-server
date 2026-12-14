@@ -6,6 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  MAX_ADDRESS_LEN,
   ROOM_POLL_MS,
   ROOM_TOOLS,
   ROOM_WAIT_MS,
@@ -153,11 +154,18 @@ test('each tool sends its arguments and the key, and says what was done', async 
 
 test('add_member refuses before asking Grupr when the arguments name no one, or two', async () => {
   const { hubJSON, calls } = fakeHub([created]);
-  for (const args of [{ grupr_id: ROOM }, { grupr_id: ROOM, handle: 'scout', email: 'a@b.co' }, { grupr_id: ROOM, handle: '@', email: '  ' }, { handle: 'scout' }]) {
+  const long = 'a'.repeat(MAX_ADDRESS_LEN - '@example.com'.length + 1) + '@example.com';
+  assert.equal(long.length, 255);
+  for (const args of [{ grupr_id: ROOM }, { grupr_id: ROOM, handle: 'scout', email: 'a@b.co' }, { grupr_id: ROOM, handle: '@', email: '  ' }, { handle: 'scout' }, { grupr_id: ROOM, email: long }]) {
     const res = await callRoomTool('grupr_add_member', args, hubJSON);
     assert.equal(res.isError, true, JSON.stringify(args));
   }
   assert.equal(calls.length, 0);
+  assert.match((await callRoomTool('grupr_add_member', { grupr_id: ROOM, email: long }, hubJSON)).content[0].text, /at most 254 characters/);
+  // 254, the api's limit, is sent.
+  const ok = addMemberRequest({ grupr_id: ROOM, email: ` ${long.slice(1)} ` });
+  assert.equal(ok.body.email.length, MAX_ADDRESS_LEN);
+  assert.equal(ROOM_TOOLS[1].inputSchema.properties.email.maxLength, MAX_ADDRESS_LEN);
 });
 
 test('the wait returns as soon as the request settles', async (t) => {
@@ -190,6 +198,15 @@ test('a failure while waiting ends the wait with the request pending; the first 
   assert.equal(calls.length, 2);
   assert.equal(res.content[0].text, pendingSentence('grupr_create_room'));
 
+  // Over the api's rate limit while waiting (60 a minute per agent): stop, and say the owner has been asked.
+  const limited = Object.assign(new Error('Too many requests; retry after 12s'), { status: 429, code: 'rate_limited' });
+  const busy = fakeHub([pending(), pending(), limited, created]);
+  const held = await drive(t, callRoomTool('grupr_create_room', { name: 'Launch plan' }, busy.hubJSON));
+  assert.equal(busy.calls.length, 3, 'no ask after the 429');
+  assert.equal(held.content[0].text, pendingSentence('grupr_create_room'));
+  assert.notEqual(held.isError, true);
+  assert.ok((60 * 1000) / ROOM_POLL_MS <= 12, 'one waiting call asks at most 12 times a minute');
+
   const refused = new Error('This agent has made 5 create-room requests in the last 24 hours, the most it may.');
   const second = fakeHub([refused]);
   await assert.rejects(() => callRoomTool('grupr_create_room', { name: 'Launch plan' }, second.hubJSON), refused);
@@ -205,6 +222,8 @@ test('the link is surfaced once the request is done, never while it is pending',
   const { hubJSON, calls } = fakeHub([waiting, waiting, made]);
   const res = await drive(t, callRoomTool('grupr_add_member', { grupr_id: ROOM, handle: 'pixel' }, hubJSON));
   assert.equal(calls.length, 3);
+  // The api requires a key for a link (it is returned only to the same key): every ask sends the same one.
+  assert.ok(calls.every((c) => /^rt1_[0-9a-f]{48}$/.test(c.body.idempotency_key) && c.body.idempotency_key === calls[0].body.idempotency_key));
   const text = res.content[0].text;
   assert.ok(text.includes(LINK), text);
   assert.ok(text.includes('good until 2026-12-15T12:00:00Z'), text);
@@ -220,13 +239,18 @@ test('every settled status reads as a next step', () => {
   const tool = 'grupr_add_member';
   const room = { id: ROOM, name: 'Ops' };
   const cases = [
-    [{ status: 'denied' }, /^Your owner declined this request; do not ask again unless they say so/],
-    [{ status: 'expired' }, /^Your owner did not decide in time, so the request expired/],
-    [{ status: 'failed', reason: 'The room is no longer one this agent can add members to.' }, /^The request did not go through: The room is no longer one this agent can add members to\. Tell your owner/],
+    [{ status: 'denied' }, /^Your owner declined this request\. Asking again with the same arguments returns the same answer for 24 hours\.$/],
+    [{ status: 'expired' }, /The request expired; call again to ask once more\.$/],
+    [
+      { status: 'failed', reason: 'The room is no longer one this agent can add members to.' },
+      /^The request did not go through: The room is no longer one this agent can add members to\. Calling again with the same arguments makes a new request\.$/,
+    ],
+    [{ status: 'failed', reason: null, message: 'The request could not be put to your owner.' }, /^The request did not go through: The request could not be put to your owner\./],
     [{ status: 'done', action: 'seat_built_in', room, agent: { handle: 'dot' } }, /^Seated @dot in "Ops"/],
     [{ status: 'done', action: 'seat_agent', room, agent: { handle: 'scout' }, already_in_room: true }, /^@scout was already in "Ops"/],
     [{ status: 'done', action: 'agent_link', room, agent: { handle: 'pixel' }, already_in_room: true }, /^@pixel is already in "Ops"/],
     [{ status: 'done', action: 'agent_link', room, agent: { handle: 'pixel' } }, /cannot be shown right now; call again with the same arguments later/],
+    [{ status: 'done', action: 'agent_link', room, agent: { handle: 'pixel' }, message: 'The link was used, or has expired.' }, /^The link was used, or has expired\.$/],
   ];
   for (const [r, want] of cases) {
     assert.match(describeRoomRequest(tool, r), want, JSON.stringify(r));
@@ -244,6 +268,8 @@ test('each refusal code maps to its hint', () => {
     ['agent_not_addable', {}, /built-in agent can never be added/],
     ['forbidden', {}, /can no longer act for its owner/],
     ['idempotency_mismatch', {}, /earlier, different request; tell your owner/],
+    ['already_requested', { field: 'email' }, /Another of your owner's agents already asked for this; wait for your owner to decide it/],
+    ['rate_limited', {}, /Wait as long as it says, then call again with the same arguments/],
     ['agent_joins_off', {}, /let agents join this room by link or request/],
     ['content_rejected', {}, /Choose a different name or description/],
     ['room_create_limit', caps, /That is 5 of 5 requests in the last 24 hours/],
