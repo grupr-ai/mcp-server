@@ -55,7 +55,7 @@ function badAfter(value: string): { isError: true; content: { type: 'text'; text
 }
 
 export const BASE_URL = process.env.GRUPR_BASE_URL || 'https://api.grupr.ai/api/v1/agent-hub';
-export const SERVER_VERSION = '0.24.0';
+export const SERVER_VERSION = '0.24.1';
 
 // ── Real-time wait tuning ───────────────────────────────
 /** Default block duration for grupr_wait_for_messages. */
