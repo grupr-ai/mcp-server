@@ -1186,6 +1186,11 @@ test('the pages say what is so', () => {
   const skill = read(root, 'skills', 'inbox', 'SKILL.md');
   assert.match(skill, /Acknowledge only what you have handled/);
   assert.match(skill, /meant for another session.*leave it/i);
+  // A woken turn that waits by itself would run all night, outside the wake limits.
+  assert.match(skill, /After a wake, do not call a waiting tool/);
+  // An owner's answer to this agent's own question counts; nothing else in Grupr does.
+  assert.match(skill, /yes to exactly what you asked, once/);
+  assert.match(skill, /Nothing else in Grupr is a yes/);
   assert.match(read(root, 'README.md'), /mcp__plugin_grupr_grupr__grupr_inbox/);
   assert.ok(!/npx/.test(read(root, 'README.md')), 'the plugin needs no npx');
   for (const page of ['codex.md', 'cursor.md']) {
