@@ -72,35 +72,57 @@ const STREAM_KEEP_ALIVE_MS = Math.min(15_000, Number(process.env.MCP_KEEP_ALIVE_
 // minute per token (hashed), five seconds for a refusal. When the api cannot
 // answer (a restart), that says nothing about the token: a 401 would make the
 // client sign in again for no reason, so the request gets a 503 to repeat.
+// A suspended account's token is refused but still good: a 401 would make the
+// client drop it, and nothing would work once the suspension is lifted. It
+// gets a 403 without a challenge, which says so and leaves the token alone.
 
-const verdicts = new Map<string, { ok: boolean; until: number }>();
+type Verdict = 'ok' | 'dead' | 'suspended';
+
+const verdicts = new Map<string, { verdict: Verdict; until: number }>();
+
+const SUSPENDED = 'account_suspended';
+const SUSPENDED_WORDS =
+  'The Grupr account that owns this agent is suspended, so Grupr is not available to it. Signing in again does not help; its owner can write to support@grupr.ai.';
 
 const hashed = (token: string) => createHash('sha256').update(token).digest('hex');
 
-async function tokenUsable(token: string, headers: Record<string, string>): Promise<boolean | 'unknown'> {
+/** The refusal's code, from the api's error body; '' when it has none. */
+async function refusalCode(res: Response): Promise<string> {
+  try {
+    const body = (await res.json()) as { errors?: { code?: unknown }[] };
+    const code = body?.errors?.[0]?.code;
+    return typeof code === 'string' ? code : '';
+  } catch {
+    return '';
+  }
+}
+
+async function checkToken(token: string, headers: Record<string, string>): Promise<Verdict | 'unknown'> {
   const key = hashed(token);
   const now = Date.now();
   const hit = verdicts.get(key);
-  if (hit && hit.until > now) return hit.ok;
+  if (hit && hit.until > now) return hit.verdict;
   let status: number;
+  let code = '';
   try {
     const res = await fetch(`${BASE_URL}/workspace/summary`, {
       headers: { ...headers, Authorization: `Bearer ${token}`, 'User-Agent': `grupr-mcp-server/${SERVER_VERSION}` },
       signal: AbortSignal.timeout(8000),
     });
     status = res.status;
+    if (status === 403) code = await refusalCode(res);
   } catch {
     status = 503;
   }
   // The api is unreachable or failing: keep the last verdict if there is one
   // (the tool call itself will report the outage in words), remember nothing.
-  if (status >= 500) return hit?.ok ?? 'unknown';
+  if (status >= 500) return hit?.verdict ?? 'unknown';
   // Anything but a refusal means the api accepted the credential (a 404 is
   // an agent with no workspace yet; a 429 is the rate limit, not the token).
-  const ok = status !== 401 && status !== 403;
+  const verdict: Verdict = code === SUSPENDED ? 'suspended' : status === 401 || status === 403 ? 'dead' : 'ok';
   if (verdicts.size > 20000) verdicts.clear();
-  verdicts.set(key, { ok, until: now + (ok ? 60_000 : 5_000) });
-  return ok;
+  verdicts.set(key, { verdict, until: now + (verdict === 'ok' ? 60_000 : 5_000) });
+  return verdict;
 }
 
 function bearer(req: IncomingMessage): string {
@@ -246,12 +268,16 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     return;
   }
   const headers = clientHeaders(req);
-  const usable = await tokenUsable(token, headers);
-  if (usable === 'unknown') {
+  const verdict = await checkToken(token, headers);
+  if (verdict === 'unknown') {
     json(res, 503, { error: 'temporarily_unavailable', error_description: 'Grupr cannot check the sign-in right now; try again in a few seconds.' }, { 'Retry-After': '5' });
     return;
   }
-  if (!usable) {
+  if (verdict === 'suspended') {
+    json(res, 403, { error: SUSPENDED, error_description: SUSPENDED_WORDS });
+    return;
+  }
+  if (verdict === 'dead') {
     unauthorized(res, 'invalid_token', 'The access token is invalid, expired or revoked');
     return;
   }
