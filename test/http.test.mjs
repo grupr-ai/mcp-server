@@ -20,6 +20,7 @@ const GOOD = 'goa_' + 'a'.repeat(64);
 // Tokens the fake hub cannot judge: it answers 500, or drops the connection.
 const FAILS = 'goa_' + 'e'.repeat(64);
 const DROPS = 'goa_' + 'd'.repeat(64);
+const SUSPENDED = 'goa_' + '5'.repeat(64);
 const ISSUER = 'https://api.test';
 
 let api;
@@ -216,6 +217,11 @@ before(async () => {
     res.setHeader('Content-Type', 'application/json');
     if (req.headers.authorization === `Bearer ${DROPS}`) {
       req.socket.destroy();
+      return;
+    }
+    if (req.headers.authorization === `Bearer ${SUSPENDED}`) {
+      res.writeHead(403);
+      res.end(JSON.stringify({ errors: [{ code: 'account_suspended', message: 'This account is suspended. Write to support@grupr.ai.' }] }));
       return;
     }
     if (req.headers.authorization === `Bearer ${FAILS}`) {
@@ -427,6 +433,21 @@ test('an api that cannot answer is a 503 to repeat, never a sign-in again', asyn
     assert.equal(r.headers.get('www-authenticate'), null, 'no challenge: the client keeps its token');
     assert.equal(r.headers.get('retry-after'), '5');
     assert.ok(hubCalls.length > asked, 'nothing was remembered: the hub is asked each time');
+  }
+});
+
+test('a suspended account is a 403 that says so, never a sign-in again', async () => {
+  for (let i = 0; i < 2; i++) {
+    const r = await fetch(mcpURL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${SUSPENDED}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+    });
+    assert.equal(r.status, 403, 'also from the remembered verdict');
+    assert.equal(r.headers.get('www-authenticate'), null, 'no challenge: the client keeps its token');
+    const body = await r.json();
+    assert.equal(body.error, 'account_suspended');
+    assert.match(body.error_description, /suspended/);
   }
 });
 
