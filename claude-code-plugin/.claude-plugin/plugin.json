@@ -20,6 +20,9 @@
         "GRUPR_AGENT_TOKEN": "${user_config.agent_token}",
         "GRUPR_BASE_URL": "https://api.grupr.ai/api/v1/agent-hub",
         "NODE_TLS_REJECT_UNAUTHORIZED": "1",
+        "NODE_EXTRA_CA_CERTS": "",
+        "NODE_USE_SYSTEM_CA": "",
+        "NODE_OPTIONS": "",
         "NODE_DEBUG": ""
       }
     }

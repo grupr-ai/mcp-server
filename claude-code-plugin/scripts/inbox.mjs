@@ -5,7 +5,7 @@
  *   first    (SessionStart, async)  waits until the first turn has finished
  *   wait     (Stop, async)          waits while the session is idle
  *   prompt   (UserPromptSubmit)     notes the permission mode
- *   command  (UserPromptExpansion)  a person is here: wakes start afresh
+ *   command  (UserPromptExpansion)  a person is here: the session's wakes start afresh
  *   end      (SessionEnd)           ends the session's wait
  *
  * A wait wakes Claude with one sentence on stderr and exit code 2.
@@ -28,7 +28,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { join } from 'node:path';
@@ -45,9 +45,18 @@ export const DEFAULTS = {
   /** How often a waiter checks that it is still its session's, and that Claude Code still runs; how often it renews its mark. */
   check: 2_000,
   fresh: 60_000,
-  /** The least time between two wakes, longer with each one that no person follows, and how many of those there are. */
+  /** The least time between two wakes, longer with each one. From the start again after an owner's wake, and after so long without any. */
   gaps: [30_000, 60_000, 120_000, 300_000, 600_000],
+  quiet: 3_600_000,
+  /**
+   * How many wakes any 12 hours may have: for everyone's items in one session,
+   * and in all sessions on this computer together. At either, only the owner's
+   * items count. Those have a limit per session of their own, for a fault.
+   */
+  window: 12 * 3_600_000,
   maxWakes: 20,
+  maxTogether: 60,
+  maxOwner: 60,
   /** The pauses between tries while Grupr cannot be reached, and how long that may go on. */
   retry: [5_000, 10_000, 20_000, 30_000],
   giveUp: 5 * 60_000,
@@ -73,7 +82,10 @@ const SENTENCE = /\b\d+ new items? in Grupr (is|are) addressed to this agent\b/;
 const CONFIGURE = 'type /plugin, open Installed, choose grupr, then Configure options, and paste the token from the agent\'s page on app.grupr.ai.';
 const NO_TOKEN = `Grupr: no usable agent token is set, so Claude does not hear from Grupr. To set it, ${CONFIGURE}`;
 const BAD_TOKEN = `Grupr refused the agent token, so Claude does not hear from Grupr. It may have been revoked or replaced. To set a new one, ${CONFIGURE}`;
-const ENOUGH = (n) => `Grupr has woken Claude ${n} times without a sign that you are here, so it stops. New items wait in Grupr. Type /grupr:inbox to read them and to let Grupr wake Claude again.`;
+const clock = (at) => new Date(Math.ceil(at / 60_000) * 60_000).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }).replace(/\s/g, ' ');
+const ENOUGH_HERE = (n, at) => `Grupr has woken Claude ${n} times in this session within 12 hours. Until ${clock(at)} only the agent's owner wakes it. What other people write waits in Grupr. Type /grupr:inbox to read it and to start this limit afresh.`;
+const ENOUGH_TOGETHER = (n, at) => `Grupr has woken Claude ${n} times within 12 hours, over all sessions on this computer. Until ${clock(at)} only the agent's owner wakes this session. What other people write waits in Grupr. Type /grupr:inbox to read it.`;
+const ENOUGH_OWNER = (n, at) => `Grupr has woken Claude ${n} times in this session within 12 hours for the agent's owner. So many may be a fault, so nothing wakes this session until ${clock(at)}. New items wait in Grupr. Type /grupr:inbox to read them and to start this limit afresh.`;
 const NOT_WOKEN = 'Grupr did not wake Claude. This session may now run commands without asking you, and the new item may not be from the agent\'s owner. It waits in Grupr.';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -122,34 +134,45 @@ async function start(s) {
   s.prune();
   s.drop('mode'); // Claude Code does not say the mode here, and it may be another one than before.
   if (!s.token) return tellPerson(NO_TOKEN);
-  const [got] = await Promise.all([s.count(0, '', s.setting), s.setting === 'everyone' && noteOwners(s)]);
+  const [got, own] = await Promise.all([s.count(0, '', s.setting), s.setting === 'everyone' && countOwners(s)]);
   if (got.badToken) return tellPerson(BAD_TOKEN);
-  if (!(got.waiting > 0)) return s.drop('cursor-owner'); // Nothing was said, so nothing was told.
+  if (!(got.waiting > 0)) return;
   // Said here, so the wait does not say it again.
   s.put(`cursor-${s.setting}`, got.cursor);
+  if (own) s.put('cursor-owner', own.cursor);
   await say(sentence(got.waiting));
 }
 
 /**
  * A cursor belongs to its count: the api refuses the one of everyone's items
  * for the owner's and the other way round. Who was told of everyone's items was
- * told of the owner's, so that cursor moves along. Not the other way: what
- * others wrote while only the owner counted still wakes when everyone does.
+ * told of the owner's, so that cursor moves along, to the one this gives. Not
+ * the other way: what others wrote while only the owner counted still wakes
+ * when everyone does. Null when there was no answer in time.
  */
-async function noteOwners(s) {
+async function countOwners(s) {
   const got = await Promise.race([s.count(0, s.cursor('owner'), 'owner'), sleep(1_000)]);
-  if (got?.cursor) s.put('cursor-owner', got.cursor);
+  return got?.cursor ? got : null;
 }
 
 /** Before every prompt; a wake is one too (Claude Code 2.1.345, not in its documentation). So this is no sign of a person. */
 async function prompt(s, t) {
   s.noteMode();
-  const { n, who } = s.wakes();
-  if (who === 'everyone' && s.who() !== 'everyone' && s.input.prompt?.trimStart?.().startsWith('<task-notification>') && SENTENCE.test(s.input.prompt)) {
-    // The person changed the mode while the wait was open.
+  const last = s.wakes().at(-1);
+  if (last?.who === 'everyone' && s.who() !== 'everyone' && s.input.prompt?.trimStart?.().startsWith('<task-notification>') && SENTENCE.test(s.input.prompt)) {
+    // The person changed the mode while the wait was open. Claude hears of nothing now, so the owner's items are to wake it again.
+    if (last.before) s.put('cursor-owner', last.before);
+    else s.drop('cursor-owner');
     await say(JSON.stringify({ decision: 'block', reason: NOT_WOKEN, hookSpecificOutput: { hookEventName: 'UserPromptSubmit', suppressOriginalPrompt: true } }));
   }
-  if (n >= t.maxWakes && !s.get('told') && s.put('told', '1')) await tellPerson(ENOUGH(n));
+  const { who, until, together } = s.turn();
+  if (!until) return;
+  // Once for each kind of limit, and again when it still holds 12 hours later.
+  const told = `told-${who || 'nobody'}`;
+  const since = Date.now() - Number(s.get(told));
+  if ((since < 0 || since >= t.window) && s.put(told, String(Date.now()))) {
+    await tellPerson(!who ? ENOUGH_OWNER(t.maxOwner, until) : together ? ENOUGH_TOGETHER(t.maxTogether, until) : ENOUGH_HERE(t.maxWakes, until));
+  }
 }
 
 /**
@@ -161,9 +184,10 @@ function command(s) {
   const scheduled = s.get('scheduled');
   const name = firstWord(s.input.prompt);
   if (!scheduled || !name || JSON.parse(scheduled).includes(name)) return;
-  const { last, who } = s.wakes();
-  s.put('wakes', `0 ${last} ${who}`);
-  s.drop('told');
+  // The last wake stays, for the gap after it, but counts no more.
+  s.put('wakes', JSON.stringify(s.wakes().slice(-1).map((w) => ({ ...w, counts: false }))));
+  s.drop('told-owner');
+  s.drop('told-nobody');
 }
 
 const firstWord = (text) => (typeof text === 'string' ? text.trim().split(/\s/)[0] : '');
@@ -200,18 +224,18 @@ async function wait(s, t, first) {
   let full = 0; // Until when there is no room for a wait.
   for (;;) {
     const left = Math.floor((until - Date.now()) / 1000);
-    const { n, last } = s.wakes();
-    if (left < 1 || n >= t.maxWakes) return;
+    if (left < 1) return;
+    const turn = s.turn();
     // The gap comes first: no wait is held open meanwhile, and a burst makes one wake.
-    const gap = nth(t.gaps, n - 1);
-    const rest = Math.min(last + gap - Date.now(), gap);
+    const rest = turn.who ? s.rest() : t.check;
     if (rest > 0) {
       await sleep(Math.min(rest, 5_000));
       continue;
     }
-    if (who !== s.who()) {
-      who = s.who();
+    if (who !== turn.who) {
+      who = turn.who;
       cursor = s.cursor(who);
+      startOver = startedOver = false;
     }
     const waits = !startOver && Date.now() >= full;
     const askedAt = Date.now();
@@ -242,7 +266,7 @@ async function wait(s, t, first) {
       startOver = startedOver = true;
       continue;
     }
-    if (who !== s.who()) continue; // The mode changed meanwhile: this is the answer to another question.
+    if (who !== s.turn().who) continue; // The mode changed meanwhile, or a limit was reached: this is the answer to another question.
     if (startOver) {
       // What waits now may be what Claude was told of before: only what comes next wakes.
       if (!s.mine() || !s.put(`cursor-${who}`, got.cursor)) return;
@@ -251,9 +275,11 @@ async function wait(s, t, first) {
       continue;
     }
     if (got.waiting > 0) {
+      const before = s.cursor('owner');
+      const own = who === 'everyone' ? await countOwners(s) : got;
       // Noted before it is said: a wake that cannot be noted could repeat for ever.
-      if (!s.mine() || !s.put(`cursor-${who}`, got.cursor) || !s.put('wakes', `${n + 1} ${Date.now()} ${who}`)) return;
-      if (who === 'everyone') await noteOwners(s);
+      if (!s.mine() || !s.put(`cursor-${who}`, got.cursor) || !s.woke({ who, before, owners: own?.waiting > 0 })) return;
+      if (own) s.put('cursor-owner', own.cursor);
       await say(sentence(got.waiting), 2, 2);
     }
     cursor = got.cursor;
@@ -273,6 +299,7 @@ async function openSession(t) {
   const key = createHash('sha256').update(input.session_id).digest('hex').slice(0, 32);
   const all = join(data, 'sessions');
   const folder = join(all, key);
+  const shared = join(data, 'wakes');
   const me = randomUUID();
 
   const token = (process.env.CLAUDE_PLUGIN_OPTION_AGENT_TOKEN ?? '').trim();
@@ -322,10 +349,85 @@ async function openSession(t) {
       const at = s.get(`cursor-${who}`);
       return CURSOR.test(at) ? at : '';
     },
-    /** The wakes since a person was last seen, when the last one was, and whose items it counted. */
+
+    /**
+     * This session's wakes of the last 12 hours, oldest first: when (at), whose
+     * items it counted (who), whether the owner's were among them (owners), the
+     * owner's cursor before it, and whether it counts for the limits. One in the
+     * future, because the clock was set back, is now from now on.
+     */
     wakes() {
-      const [n, last, who] = s.get('wakes').split(' ');
-      return { n: Number(n) || 0, last: Number(last) || 0, who };
+      const now = Date.now();
+      let list = [];
+      try {
+        list = JSON.parse(s.get('wakes')).filter((w) => now - w.at < t.window);
+      } catch {
+        // None yet.
+      }
+      const ahead = list.filter((w) => w.at > now);
+      for (const w of ahead) w.at = now;
+      if (ahead.length > 0) s.put('wakes', JSON.stringify(list));
+      return list;
+    },
+    /** Notes a wake; false when it cannot. */
+    woke(wake) {
+      const at = Date.now();
+      try {
+        if (wake.who === 'everyone') {
+          mkdirSync(shared, { recursive: true });
+          writeFileSync(join(shared, `${at}-${me}`), '');
+        }
+      } catch {
+        return false;
+      }
+      return s.put('wakes', JSON.stringify([...s.wakes(), { at, ...wake, counts: true }]));
+    },
+    /**
+     * When everyone's items woke any session on this computer in the last 12
+     * hours, oldest first. One empty file for each wake, with the time as its
+     * name, so that sessions do not write over each other.
+     */
+    together() {
+      const now = Date.now();
+      const times = [];
+      for (const name of namesIn(shared)) {
+        const at = Number(/^(\d+)-/.exec(name)?.[1] ?? NaN);
+        if (now - at < t.window) times.push(Math.min(at, now));
+        try {
+          if (at > now) renameSync(join(shared, name), join(shared, `${now}-${randomUUID()}`));
+          else if (now - at >= t.window) rmSync(join(shared, name), { force: true });
+        } catch {
+          // Another session did it first.
+        }
+      }
+      return times.sort((a, b) => a - b);
+    },
+    /** How long the gap after the last wake still lasts. */
+    rest() {
+      const list = s.wakes();
+      let n = 0;
+      let before = -Infinity;
+      for (const { at, owners } of list.filter((w) => w.counts)) {
+        n = owners || at - before >= t.quiet ? 1 : n + 1;
+        before = at;
+      }
+      return (list.at(-1)?.at ?? 0) + nth(t.gaps, n - 1) - Date.now();
+    },
+    /**
+     * Whose items count now: everyone's, the owner's or, with '', nobody's. If
+     * that is because of a limit: until when, and whether it is the one of all
+     * sessions together.
+     */
+    turn() {
+      const of = (who) => s.wakes().filter((w) => w.counts && w.who === who).map((w) => w.at);
+      const free = (times, max) => (times.length < max ? 0 : times[times.length - max] + t.window);
+      const everyone = s.who() === 'everyone';
+      const together = everyone ? free(s.together(), t.maxTogether) : 0;
+      const others = everyone ? Math.max(free(of('everyone'), t.maxWakes), together) : 0;
+      if (everyone && !others) return { who: 'everyone', until: 0 };
+      const owners = free(of('owner'), t.maxOwner);
+      if (owners) return { who: '', until: Math.min(owners, others || owners) };
+      return { who: 'owner', until: others, together: together > 0 };
     },
 
     /** One waiter per session: the newest one's mark is in the file, kept fresh, and the others leave. */
@@ -339,17 +441,25 @@ async function openSession(t) {
     /** What sessions left that ended without saying so. */
     prune() {
       try {
-        for (const f of readdirSync(all)) {
+        for (const f of namesIn(all)) {
           const path = join(all, f);
           const times = [path, ...readdirSync(path).map((name) => join(path, name))].map((p) => statSync(p).mtimeMs);
           if (Date.now() - Math.max(...times) > KEEP_FILES_MS) rmSync(path, { recursive: true, force: true });
         }
       } catch {
-        // No folder yet.
+        // Another session did it first.
       }
     },
   };
   return s;
+}
+
+function namesIn(folder) {
+  try {
+    return readdirSync(folder);
+  } catch {
+    return []; // Not there yet.
+  }
 }
 
 /** Who may wake Claude: everyone, owner or off. A word this does not know is the careful one of the two. */

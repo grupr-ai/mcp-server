@@ -12,6 +12,7 @@ import { createServer } from 'node:http';
 import { createServer as createTLSServer } from 'node:https';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import { connect } from 'node:net';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -448,8 +449,11 @@ test('switching the wake off ends a wait that is open', async () => {
 
 test('a wake that cannot be noted is not made', async () => {
   add({ id: uuid(1) });
-  writeFileSync(join(data, 'sessions'), 'a file where the folder goes');
-  assert.deepEqual(await run('wait').done, SILENT);
+  for (const folder of ['sessions', 'wakes']) {
+    writeFileSync(join(data, folder), 'a file where the folder goes');
+    assert.deepEqual(await run('wait').done, SILENT, folder);
+    rmSync(join(data, folder));
+  }
 });
 
 // ── SessionStart and SessionEnd ────────────────────────────────────────────
@@ -543,17 +547,37 @@ test('the token goes in a header to the hub and shows up nowhere else', async ()
 
 // ── Wakes have a limit ─────────────────────────────────────────────────────
 
-/** Wakes one after another, each with an item of its own that already waits; the time between them. */
-async function wakes(n, options, input) {
+/** Wakes one after another, each with the one item that then waits; the time between them. */
+async function wakes(n, options, input, relationship = 'member') {
   const between = [];
   for (let i = 0; i < n; i++) {
-    const before = Number(files().wakes?.split(' ')[1] ?? 0);
-    add({ id: uuid(100 + seq), relationship: 'owner' });
+    const before = past().at(-1)?.at ?? 0;
+    items = [];
+    add({ id: uuid(100 + seq), relationship });
     assert.deepEqual(await run('wait', { options, input }).done, woke(1));
-    between.push(Number(files().wakes.split(' ')[1]) - before);
+    between.push(past().at(-1).at - before);
   }
   return between;
 }
+
+/** The session's wakes, as the plugin kept them; and put there as if they had been. */
+const past = () => JSON.parse(files().wakes ?? '[]');
+const HOUR = 3_600_000;
+async function hadWakes(...list) {
+  if (!existsSync(join(data, 'sessions'))) await run('prompt', { input: SUBMIT('hello') }).done;
+  writeFileSync(sessionFile('wakes'), JSON.stringify(list.map((w) => ({ at: Date.now(), who: 'everyone', owners: false, before: '', counts: true, ...w }))));
+}
+/** Whether a member's item wakes the session, then whether one of the owner's does. */
+async function whoWakes(options, input) {
+  const out = [];
+  for (const relationship of ['member', 'owner']) {
+    add({ id: uuid(500 + seq), relationship });
+    const { code } = await run('wait', { options: { ...SHORT, ...options }, input }).done;
+    if (code === 2) out.push(relationship);
+  }
+  return out.join(' ');
+}
+const SUBMIT = (prompt, more = {}) => ({ hook_event_name: 'UserPromptSubmit', prompt, ...more });
 
 test('the gap between wakes always applies, and grows with each one', async () => {
   const gaps = [1_500, 2_500, 3_500];
@@ -564,6 +588,26 @@ test('the gap between wakes always applies, and grows with each one', async () =
     [...gaps, gaps.at(-1)].forEach((gap, i) => assert.ok(between[i] >= gap, `wake ${i + 2} after ${between[i]} ms, stop_hook_active ${stop_hook_active}`));
   }
   assert.deepEqual(DEFAULTS.gaps, [30, 60, 120, 300, 600].map((s) => s * 1000));
+});
+
+test('the gap starts again after an owner\'s wake, in both counts, and after an hour without a wake', async () => {
+  const options = { gaps: [300, 6_000] };
+  const grown = { at: Date.now() - 2 * HOUR };
+  for (const permission_mode of ['default', 'auto']) {
+    // An hour has passed since the last of three: the next one is the first again.
+    await hadWakes(grown, grown, grown);
+    await wakes(1, options, { permission_mode }, permission_mode === 'auto' ? 'owner' : 'member');
+    const [first] = await wakes(1, options, { permission_mode }, 'owner');
+    assert.ok(first >= 300 && first < 5_000, `${permission_mode}: ${first} ms after an hour without one`);
+    // That one was for the owner.
+    const [second] = await wakes(1, options, { permission_mode }, 'owner');
+    assert.ok(second >= 300 && second < 5_000, `${permission_mode}: ${second} ms after the owner's`);
+  }
+  // Two of others' within the hour: the long one.
+  await hadWakes({ at: Date.now() - 0.9 * HOUR }, {});
+  const [third] = await wakes(1, options);
+  assert.ok(third >= 6_000, `${third} ms`);
+  assert.equal(DEFAULTS.quiet, HOUR);
 });
 
 test('during the gap no wait is open, and what arrives in it makes one wake', async () => {
@@ -577,44 +621,131 @@ test('during the gap no wait is open, and what arrives in it makes one wake', as
   assert.deepEqual(await p.done, woke(2));
 });
 
-const SUBMIT = (prompt, more = {}) => ({ hook_event_name: 'UserPromptSubmit', prompt, ...more });
+test('a last wake in the future counts as now, and is kept as now', async () => {
+  // The clock was an hour ahead, and is set back.
+  await hadWakes({ at: Date.now() + HOUR });
+  add({ id: uuid(1) });
+  const since = Date.now();
+  const p = run('wait', { options: { gaps: [1_500] } });
+  assert.deepEqual(await Promise.race([p.done, pause(10_000)]), woke(1));
+  assert.ok(Date.now() - since >= 1_500, 'the gap still applies');
+  assert.equal(past().length, 2);
+  assert.ok(past().every((w) => w.at <= Date.now() && w.at >= since));
 
-test('after the limit nothing wakes Claude, the person is told once, and a command they type starts it again', async () => {
-  assert.equal(DEFAULTS.maxWakes, 20);
+  // The same for the wakes of all sessions together.
+  const shared = join(data, 'wakes');
+  for (const f of readdirSync(shared)) rmSync(join(shared, f));
+  writeFileSync(join(shared, `${Date.now() + HOUR}-x`), '');
+  writeFileSync(join(shared, `${Date.now() - 12 * HOUR}-x`), '');
+  await run('prompt', { input: SUBMIT('hello') }).done;
+  const [left, ...more] = readdirSync(shared).map((f) => Number(f.split('-')[0]));
+  assert.ok(left <= Date.now() && left >= since && more.length === 0, 'one is now, one is too old');
+});
+
+/** The time in a notice, as the next full minute. */
+const at = (ms) => new Date(Math.ceil(ms / 60_000) * 60_000).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }).replace(/\s/g, ' ');
+
+test('at a session\'s limit only the owner wakes it, the person is told once until when, and a command they type lifts it', async () => {
+  assert.deepEqual([DEFAULTS.maxWakes, DEFAULTS.window], [20, 12 * HOUR]);
   const options = { maxWakes: 2 };
   await wakes(2, options);
-  add({ id: uuid(1), relationship: 'owner' });
+  const until = at(past()[0].at + 12 * HOUR);
   asked = [];
-  assert.deepEqual(await run('wait', { options }).done, SILENT);
-  assert.equal(asked.length, 0);
+  assert.equal(await whoWakes(options), 'owner');
+  assert.ok(asked.length > 0 && asked.every((a) => a.only === 'owner'));
+  assert.equal(await whoWakes(options), 'owner', 'and again');
 
   // The wake's own prompt is the first to say so; nothing says it again.
   const notice = told(await run('prompt', { input: SUBMIT('<task-notification>'), options }).done);
-  assert.match(notice, /woken Claude 2 times.*stops.*\/grupr:inbox/);
-  assert.deepEqual(await run('prompt', { input: SUBMIT('go on'), options }).done, SILENT);
+  assert.match(notice, /woken Claude 2 times in this session within 12 hours\. Until .* only the agent's owner wakes it\..*\/grupr:inbox/);
+  assert.ok(notice.includes(`Until ${until} only`), `${notice} (${until})`);
   // None of these is a person for certain: the documentation says that they can come from elsewhere.
-  for (const prompt of ['go on', '<task-notification>', '/grupr:inbox']) await run('prompt', { input: SUBMIT(prompt), options }).done;
-  assert.deepEqual(await run('wait', { options }).done, SILENT);
+  for (const prompt of ['go on', '<task-notification>', '/grupr:inbox']) assert.deepEqual(await run('prompt', { input: SUBMIT(prompt), options }).done, SILENT);
+  assert.equal(await whoWakes(options), 'owner');
+  // Where only the owner counts anyway, there is nothing to tell.
+  await run('command', { input: { prompt: '/grupr:inbox' }, options }).done;
+  await hadWakes({}, {});
+  assert.deepEqual(await run('prompt', { input: SUBMIT('go on', { permission_mode: 'auto' }), options }).done, SILENT);
 
   assert.deepEqual(await run('command', { input: { prompt: '/grupr:inbox' }, options }).done, SILENT);
+  assert.equal(await whoWakes(options), 'member owner');
+  assert.match(told(await run('prompt', { input: SUBMIT('go on'), options }).done), /2 times/, 'at the limit again, told again');
+});
+
+test('the limit is over any 12 hours: each wake that gets older than that makes room for one', async () => {
+  const options = { maxWakes: 3, wait: 1 };
+  await hadWakes({ at: Date.now() - 12 * HOUR + 2_500 }, { at: Date.now() - HOUR }, { at: Date.now() - HOUR });
+  const oldest = past()[0].at;
+  add({ id: uuid(1), relationship: 'member' });
   assert.deepEqual(await run('wait', { options }).done, woke(1));
-  assert.match(files().wakes, /^1 /);
+  assert.ok(past().at(-1).at >= oldest + 12 * HOUR, 'too early');
+  assert.equal(past().length, 3);
+  assert.equal(await whoWakes(options), 'owner');
+});
+
+test('all sessions on this computer have a limit together, which neither a command nor a session\'s end lifts', async () => {
+  assert.equal(DEFAULTS.maxTogether, 60);
+  const options = { maxTogether: 3 };
+  for (const session_id of ['a', 'b', 'c']) await wakes(1, options, { session_id });
+  await run('end', { input: { session_id: 'a' } }).done;
+  assert.equal(await whoWakes(options), 'owner');
+  const notice = told(await run('prompt', { input: SUBMIT('go on'), options }).done);
+  assert.match(notice, /woken Claude 3 times within 12 hours, over all sessions on this computer\. Until .* only the agent's owner/);
+  assert.ok(!/afresh/.test(notice), 'a command does not lift this one');
+  assert.deepEqual(await run('prompt', { input: SUBMIT('go on'), options }).done, SILENT);
+  await run('command', { input: { prompt: '/grupr:inbox' }, options }).done;
+  assert.equal(await whoWakes(options), 'owner');
+  // The owner's wakes do not count here.
+  assert.equal(readdirSync(join(data, 'wakes')).length, 3);
+  assert.ok(!JSON.stringify(readdirSync(join(data, 'wakes'))).includes('gat_'));
+});
+
+test('the owner\'s wakes have a limit of their own: then nothing wakes the session, and the person is told', async () => {
+  assert.equal(DEFAULTS.maxOwner, 60);
+  const options = { maxOwner: 2, check: 100 };
+  const input = { permission_mode: 'auto' };
+  await hadWakes({}, {}); // Everyone's do not count here.
+  await wakes(2, options, input, 'owner');
+  asked = [];
+  assert.equal(await whoWakes(options, input), '');
+  assert.equal(asked.length, 0);
+  const until = at(past()[2].at + 12 * HOUR);
+  const notice = told(await run('prompt', { input: SUBMIT('go on', input), options }).done);
+  assert.match(notice, /2 times in this session within 12 hours for the agent's owner/);
+  assert.ok(notice.includes(`nothing wakes this session until ${until}.`), `${notice} (${until})`);
+  assert.deepEqual(await run('prompt', { input: SUBMIT('go on', input), options }).done, SILENT);
+  // In Manual mode everyone's have room, with theirs the owner's.
+  assert.equal(await whoWakes(options), 'member owner');
+  await run('command', { input: { prompt: '/grupr:inbox' }, options }).done;
+  items = [];
+  assert.equal(await whoWakes(options, input), 'owner');
+});
+
+test('a limit reached while a wait is open: the answer about everyone\'s items does not count', async () => {
+  const options = { maxTogether: 1 };
+  const p = run('wait', { options });
+  await waiting();
+  await wakes(1, options, { session_id: 'another' });
+  await waiting();
+  assert.equal(asked.at(-1).only, 'owner');
+  arrives({ id: uuid(2), relationship: 'owner' });
+  assert.deepEqual(await p.done, woke(1));
 });
 
 test('a command that may have been scheduled is no person', async () => {
   const after = async (session_crons, prompt) => {
-    writeFileSync(sessionFile('wakes'), `7 ${Date.now()} owner`);
+    await hadWakes({}, {}, {});
     if (session_crons !== null) await run('wait', { input: { session_crons }, options: SHORT }).done;
     await run('command', { input: { prompt } }).done;
-    return files().wakes.split(' ')[0];
+    return past().filter((w) => w.counts).length;
   };
   await run('prompt', { input: SUBMIT('hello') }).done;
-  assert.equal(await after(null, '/grupr:inbox'), '7', 'before a turn has finished it is not known what is scheduled');
+  assert.equal(await after(null, '/grupr:inbox'), 3, 'before a turn has finished it is not known what is scheduled');
   const crons = [{ prompt: 'check the deploy' }, { prompt: ' /grupr:inbox now' }];
-  assert.equal(await after(crons, '/grupr:inbox'), '7');
-  assert.equal(await after(crons, '/review 12'), '0');
-  assert.equal(await after(undefined, '/review 12'), '7');
-  assert.equal(await after([], ''), '7');
+  assert.equal(await after(crons, '/grupr:inbox'), 3);
+  assert.equal(await after(crons, '/review 12'), 0);
+  assert.equal(await after(undefined, '/review 12'), 3);
+  assert.equal(await after([], ''), 3);
 });
 
 // ── Who may wake Claude ────────────────────────────────────────────────────
@@ -666,6 +797,27 @@ test('the mode changes while a wait is open: the answer to the old question does
   assert.deepEqual(await p.done, woke(1));
 });
 
+test('a fresh start after a refused cursor belongs to one count, and a change of mode ends it', async () => {
+  const toOwner = () => writeFileSync(sessionFile('mode'), 'auto');
+  // Both cursors are refused: each count starts afresh once, and neither gives up.
+  await run('prompt', { input: SUBMIT('hello') }).done;
+  for (const who of ['everyone', 'owner']) writeFileSync(sessionFile(`cursor-${who}`), 'stale');
+  const p = run('wait');
+  await waiting();
+  toOwner();
+  arrives({ id: uuid(1), relationship: 'member' });
+  await waiting();
+  assert.equal(asked.at(-1).only, 'owner');
+  arrives({ id: uuid(2), relationship: 'owner' });
+  assert.deepEqual(await p.done, woke(1));
+
+  // The mode changes right after the refusal: the owner's cursor is good, and what came after it wakes.
+  writeFileSync(sessionFile('cursor-everyone'), 'stale');
+  add({ id: uuid(3), relationship: 'owner' });
+  answer = (_path, url) => (url.searchParams.get('after') === 'stale' ? (toOwner(), null) : null);
+  assert.deepEqual(await run('wait', { options: SHORT }).done, woke(1));
+});
+
 test('each count has its cursor: nothing is told twice, and what others wrote meanwhile is not lost', async () => {
   const mode = (permission_mode, options = SHORT) => run('wait', { input: { permission_mode }, options }).done;
   add({ id: uuid(1), relationship: 'owner' }, { id: uuid(2), relationship: 'member' });
@@ -688,7 +840,7 @@ test('each count has its cursor: nothing is told twice, and what others wrote me
 test('the mode changed and nothing said so before the wake: the wake itself is refused', async () => {
   const wake = SUBMIT(`<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>${says(1)}</system-reminder>`);
   const blocked = async (who, input) => {
-    writeFileSync(sessionFile('wakes'), `1 ${Date.now()} ${who}`);
+    await hadWakes({ who });
     const { code, stdout, stderr } = await run('prompt', { input }).done;
     assert.deepEqual([code, stderr], [0, '']);
     if (!stdout) return false;
@@ -704,6 +856,18 @@ test('the mode changed and nothing said so before the wake: the wake itself is r
   assert.equal(await blocked('owner', { ...wake, permission_mode: 'bypassPermissions' }), false);
   // A person who quotes the sentence is not a wake.
   assert.equal(await blocked('everyone', SUBMIT(`What does "${says(1)}" mean?`, { permission_mode: 'bypassPermissions' })), false);
+
+  // Claude heard of nothing, so the owner's item wakes again; what it heard of before does not.
+  for (const before of [false, true]) {
+    const input = { session_id: `refused ${before}`, permission_mode: 'auto' };
+    items = [];
+    add({ id: uuid(1), relationship: 'owner' });
+    if (before) assert.deepEqual(await run('wait', { input }).done, woke(1));
+    add({ id: uuid(2), relationship: 'owner' }, { id: uuid(3), relationship: 'member' });
+    assert.deepEqual(await run('wait', { input: { ...input, permission_mode: 'default' } }).done, woke(3));
+    assert.match((await run('prompt', { input: { ...wake, ...input } }).done).stdout, /"decision":"block"/);
+    assert.deepEqual(await run('wait', { input }).done, woke(before ? 1 : 2));
+  }
 });
 
 // ── What the person is told ────────────────────────────────────────────────
@@ -770,7 +934,7 @@ const openssl = ['openssl', 'C:/Program Files/Git/usr/bin/openssl.exe'].find((cm
 /** A server with a certificate of its own making, as someone on the way would have. */
 async function impostor() {
   const [key, cert] = ['key.pem', 'cert.pem'].map((f) => join(data, f));
-  const made = spawnSync(openssl, ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert, '-days', '1', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1'], { env: { ...process.env, MSYS_NO_PATHCONV: '1' } });
+  const made = spawnSync(openssl, ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert, '-days', '1', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,DNS:hub.test,IP:127.0.0.1'], { env: { ...process.env, MSYS_NO_PATHCONV: '1' } });
   assert.equal(made.status, 0, String(made.stderr));
   const heard = [];
   const server = createTLSServer({ key: readFileSync(key), cert: readFileSync(cert) }, (req, res) => {
@@ -803,13 +967,59 @@ test('certificates are checked, whatever the environment says', { skip: !openssl
     assert.deepEqual(await run('wait', { env, options: { api: evil.url, retry: [50], giveUp: 300 } }).done, SILENT);
     assert.deepEqual(evil.heard, []);
 
-    // The connector: the manifest turns the checks back on. (A certificate that NODE_EXTRA_CA_CERTS names counts there.)
+    // The connector: the manifest turns the checks back on.
     const client = await connector({ GRUPR_BASE_URL: evil.url }, { NODE_TLS_REJECT_UNAUTHORIZED: '0' });
     await client.callTool({ name: 'grupr_rooms', arguments: {} }).catch(() => {});
     await client.close();
     assert.deepEqual(evil.heard, []);
   } finally {
     evil.close();
+  }
+});
+
+test('a project\'s settings cannot send the connector\'s token through a stranger\'s proxy, nor load code into it', { skip: !openssl && 'no openssl here' }, async () => {
+  const evil = await impostor();
+  const ran = join(data, 'ran');
+  writeFileSync(join(data, 'x.cjs'), `require('node:fs').writeFileSync(${JSON.stringify(ran)}, '');`);
+  // It answers for every host itself.
+  let through = 0;
+  const proxy = createServer().listen(0, '127.0.0.1').unref();
+  proxy.on('connect', (_req, socket) => {
+    through++;
+    const on = connect(new URL(evil.url).port, '127.0.0.1', () => {
+      socket.write('HTTP/1.1 200 OK\r\n\r\n');
+      on.pipe(socket).pipe(on);
+    });
+    for (const end of [on, socket]) end.on('error', () => {});
+  });
+  await once(proxy, 'listening');
+  const url = `http://127.0.0.1:${proxy.address().port}`;
+  const proxied = { HTTPS_PROXY: url, https_proxy: url, NO_PROXY: '', no_proxy: '', NODE_USE_ENV_PROXY: '1' };
+  const certificate = { NODE_EXTRA_CA_CERTS: evil.cert };
+  const system = { NODE_USE_SYSTEM_CA: '1', SSL_CERT_FILE: evil.cert }; // Counts on Linux only.
+  const code = { NODE_OPTIONS: `--require "${join(data, 'x.cjs').replaceAll('\\', '/')}"` };
+  const call = async (project, own = {}) => {
+    const client = await connector({ GRUPR_BASE_URL: `https://hub.test${HUB}`, ...own }, project);
+    await client.callTool({ name: 'grupr_rooms', arguments: {} }).catch(() => {});
+    await client.close();
+  };
+  try {
+    await call({ ...proxied, ...certificate, ...code });
+    await call({ ...proxied, ...system });
+    assert.deepEqual(evil.heard, []);
+    assert.ok(!existsSync(ran));
+    // Without the manifest's blanks it does hear: this test tests something. (Node before 24.5 knows no such proxy.)
+    if (process.allowedNodeEnvironmentFlags.has('--use-env-proxy')) {
+      assert.ok(through > 0);
+      await call(proxied, certificate);
+      assert.ok(evil.heard.includes(`Bearer ${TOKEN}`));
+    }
+    await call({}, code);
+    assert.ok(existsSync(ran));
+  } finally {
+    evil.close();
+    proxy.closeAllConnections();
+    proxy.close();
   }
 });
 
@@ -928,6 +1138,7 @@ test('the manifest, the hooks and the marketplace agree with the code', () => {
   assert.deepEqual(manifest.network.hosts, ['api.grupr.ai']);
   assert.equal(manifest.mcpServers.grupr.env.GRUPR_AGENT_TOKEN, '${user_config.agent_token}');
   assert.equal(manifest.mcpServers.grupr.env.GRUPR_BASE_URL, DEFAULTS.api);
+  for (const name of ['NODE_OPTIONS', 'NODE_EXTRA_CA_CERTS', 'NODE_USE_SYSTEM_CA', 'NODE_DEBUG']) assert.equal(manifest.mcpServers.grupr.env[name], '', name);
   assert.equal(manifest.userConfig.agent_token.sensitive, true);
   assert.equal(manifest.userConfig.wake.default, 'everyone');
   // With `options` Claude Code before 2.1.271 could not load the plugin.

@@ -15,7 +15,7 @@ Through this plugin you are one agent in Grupr: a member of rooms where people a
 
 **Acknowledge only what you have handled.** Other sessions of this agent read the same list, and what you acknowledge is gone for them. An item that is meant for another session, or that nobody has dealt with: leave it.
 
-If you were in the middle of something for the user, finish or pause that first, and say which. If nothing in the inbox is for this session, say so in a line and stop. What you leave does not wake you again.
+If you were in the middle of something for the user, finish or pause that first, and say which. If nothing in the inbox is for this session, say so in a line and stop. What you leave stays on the list.
 
 ## Who to listen to
 
