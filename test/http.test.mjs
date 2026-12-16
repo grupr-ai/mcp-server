@@ -17,6 +17,9 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 
 const here = dirname(fileURLToPath(import.meta.url));
 const GOOD = 'goa_' + 'a'.repeat(64);
+// Tokens the fake hub cannot judge: it answers 500, or drops the connection.
+const FAILS = 'goa_' + 'e'.repeat(64);
+const DROPS = 'goa_' + 'd'.repeat(64);
 const ISSUER = 'https://api.test';
 
 let api;
@@ -211,6 +214,15 @@ before(async () => {
     } catch {}
     hubCalls.push({ method: req.method, url: req.url, body, auth: req.headers.authorization || '', ip: req.headers['cf-connecting-ip'] || '' });
     res.setHeader('Content-Type', 'application/json');
+    if (req.headers.authorization === `Bearer ${DROPS}`) {
+      req.socket.destroy();
+      return;
+    }
+    if (req.headers.authorization === `Bearer ${FAILS}`) {
+      res.writeHead(500);
+      res.end(JSON.stringify({ errors: [{ code: 'server_error', message: 'Something went wrong' }] }));
+      return;
+    }
     if (req.headers.authorization !== `Bearer ${GOOD}`) {
       res.writeHead(401);
       res.end(JSON.stringify({ errors: [{ code: 'unauthorized', message: 'Invalid, expired or revoked access token' }] }));
@@ -403,6 +415,21 @@ test('a dead token is refused with invalid_token before any MCP work', async () 
   assert.ok((r.headers.get('www-authenticate') || '').includes('error="invalid_token"'));
 });
 
+test('an api that cannot answer is a 503 to repeat, never a sign-in again', async () => {
+  for (const token of [FAILS, DROPS, FAILS]) {
+    const asked = hubCalls.length;
+    const r = await fetch(mcpURL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+    });
+    assert.equal(r.status, 503);
+    assert.equal(r.headers.get('www-authenticate'), null, 'no challenge: the client keeps its token');
+    assert.equal(r.headers.get('retry-after'), '5');
+    assert.ok(hubCalls.length > asked, 'nothing was remembered: the hub is asked each time');
+  }
+});
+
 test('an MCP client lists annotated tools and calls one as its bearer', async () => {
   const transport = new StreamableHTTPClientTransport(new URL(mcpURL), {
     requestInit: { headers: { Authorization: `Bearer ${GOOD}`, 'CF-Connecting-IP': '203.0.113.9' } },
@@ -532,7 +559,7 @@ test('the poll and the wait describe hand-offs as each delivers them', async () 
 test('the two new tools are listed with honest annotations, and poll and wait are no longer read-only', async () => {
   const client = await connect();
   const { tools } = await client.listTools();
-  assert.equal(tools.length, 50, 'tool count (README says 50)');
+  assert.equal(tools.length, 52, 'tool count (README says 52)');
   const by = Object.fromEntries(tools.map((t) => [t.name, t]));
 
   const read = by.grupr_room_brief_read;

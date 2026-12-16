@@ -16,10 +16,23 @@
  * process; the discovery documents and the OAuth endpoints are the api's.
  * The documents are served here too for standalone deployments.
  *
- * Stateless: a fresh Server + transport per request, plain JSON responses
- * (no SSE), no sessions to lose on restart. Tool calls that wait (
+ * Stateless: a fresh Server + transport per request, plain JSON responses,
+ * no sessions to lose on restart. An initialize is answered with a random
+ * Mcp-Session-Id, which nothing here stores: whatever well-formed id a client
+ * sends later is passed to the api as the name of that client, so two windows
+ * on one sign-in each hear everything, and a client that sends none works the
+ * same, without a name. It is a label, never a permission. Tool calls that wait (
  * grupr_wait_for_messages) hold the request open; GRUPR_MAX_WAIT_SECONDS caps
  * that below the proxy's cut-off.
+ *
+ * One exception: a call of grupr_wait_for_inbox is answered with a stream
+ * (SSE), because it may wait 10 minutes and Cloudflare ends a response that
+ * sends nothing for 100 seconds. The stream carries a comment line every
+ * KEEP_ALIVE_MS, and progress notifications when the client asked for them,
+ * then the one answer. Everything in front of this process has to pass the
+ * stream on as it comes: Cloudflare does for text/event-stream, and so does
+ * Caddy's reverse_proxy, as long as no response buffering or compression is
+ * switched on for /mcp (the response says no-transform).
  *
  * Environment:
  *   MCP_PORT                 default 8787
@@ -30,12 +43,16 @@
  *   GRUPR_BASE_URL           the agent-hub base this process calls
  *                            (http://api:3000/api/v1/agent-hub inside compose)
  *   GRUPR_MAX_WAIT_SECONDS   see server.ts
+ *   MCP_KEEP_ALIVE_MS        how often a stream says it is alive (default 10000,
+ *                            at most 15000)
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { setMaxListeners } from 'node:events';
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { BASE_URL, SERVER_VERSION, createServer, newSession, runWithSession } from './server.js';
+import { INBOX_WAIT_SECONDS, KEEP_ALIVE_MS, isStreamedTool } from './inbox.js';
+import { BASE_URL, MAX_WAIT_SECONDS, SERVER_VERSION, createServer, newSession, runWithSession } from './server.js';
 
 const PORT = Number(process.env.MCP_PORT ?? 8787);
 const HOST = process.env.MCP_HOST || '0.0.0.0';
@@ -44,6 +61,7 @@ const PUBLIC_URL = (process.env.MCP_PUBLIC_URL || 'https://api.grupr.ai').replac
 const RESOURCE = PUBLIC_URL + MCP_PATH;
 const RESOURCE_METADATA = PUBLIC_URL + '/.well-known/oauth-protected-resource' + MCP_PATH;
 const MAX_BODY = 1 << 20;
+const STREAM_KEEP_ALIVE_MS = Math.min(15_000, Number(process.env.MCP_KEEP_ALIVE_MS) || KEEP_ALIVE_MS);
 
 // ── Bearer check ────────────────────────────────────────
 //
@@ -51,29 +69,35 @@ const MAX_BODY = 1 << 20;
 // early whether the bearer is usable, so that a dead one gets the 401 that
 // makes the client re-authorize instead of an initialize that succeeds and
 // tool calls that all fail. One cheap authenticated read, remembered a
-// minute per token (hashed), five seconds for a refusal.
+// minute per token (hashed), five seconds for a refusal. When the api cannot
+// answer (a restart), that says nothing about the token: a 401 would make the
+// client sign in again for no reason, so the request gets a 503 to repeat.
 
 const verdicts = new Map<string, { ok: boolean; until: number }>();
 
-async function tokenUsable(token: string, headers: Record<string, string>): Promise<boolean> {
-  const key = createHash('sha256').update(token).digest('hex');
+const hashed = (token: string) => createHash('sha256').update(token).digest('hex');
+
+async function tokenUsable(token: string, headers: Record<string, string>): Promise<boolean | 'unknown'> {
+  const key = hashed(token);
   const now = Date.now();
   const hit = verdicts.get(key);
   if (hit && hit.until > now) return hit.ok;
-  let ok: boolean;
+  let status: number;
   try {
     const res = await fetch(`${BASE_URL}/workspace/summary`, {
       headers: { ...headers, Authorization: `Bearer ${token}`, 'User-Agent': `grupr-mcp-server/${SERVER_VERSION}` },
       signal: AbortSignal.timeout(8000),
     });
-    // Anything but a refusal means the api accepted the credential (a 404 is
-    // an agent with no workspace yet; a 429 is the rate limit, not the token).
-    ok = res.status !== 401 && res.status !== 403;
+    status = res.status;
   } catch {
-    // The api is unreachable: keep the last verdict if there is one. The
-    // tool call itself will report the outage in words.
-    return hit?.ok ?? false;
+    status = 503;
   }
+  // The api is unreachable or failing: keep the last verdict if there is one
+  // (the tool call itself will report the outage in words), remember nothing.
+  if (status >= 500) return hit?.ok ?? 'unknown';
+  // Anything but a refusal means the api accepted the credential (a 404 is
+  // an agent with no workspace yet; a 429 is the rate limit, not the token).
+  const ok = status !== 401 && status !== 403;
   if (verdicts.size > 20000) verdicts.clear();
   verdicts.set(key, { ok, until: now + (ok ? 60_000 : 5_000) });
   return ok;
@@ -97,6 +121,30 @@ function clientHeaders(req: IncomingMessage): Record<string, string> {
     '';
   return ip ? { 'CF-Connecting-IP': ip } : {};
 }
+
+// ── Sessions ────────────────────────────────────────────
+
+const SESSION_HEADER = 'mcp-session-id';
+const SESSION_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+/** The session id a request carries, when it has the form of one given here; '' otherwise. */
+function sessionId(req: IncomingMessage): string {
+  const id = req.headers[SESSION_HEADER];
+  return typeof id === 'string' && SESSION_ID.test(id) ? id : '';
+}
+
+/**
+ * The calls being answered now that can be cancelled, by token, session and
+ * request id: a cancellation arrives as a request of its own. A client
+ * without a session id has none (its ids are not told apart from another
+ * window's); hanging up ends its call all the same.
+ */
+const running = new Map<string, () => void>();
+const callKey = (token: string, session: string, id: unknown) => JSON.stringify([hashed(token), session, id]);
+
+/** Aborts when this process is told to stop: every open wait answers and ends, and every open GET stream ends. */
+const stopping = new AbortController();
+setMaxListeners(0, stopping.signal);
 
 // ── Responses ───────────────────────────────────────────
 
@@ -157,6 +205,18 @@ function readBody(req: IncomingMessage): Promise<unknown> {
   });
 }
 
+/**
+ * Whether the answer is streamed: one tools/call of a waiting tool, from a
+ * client that takes text/event-stream. A batch is not: its other answers
+ * would wait with it.
+ */
+function streamed(req: IncomingMessage, { method, params }: Message): boolean {
+  return (req.headers.accept ?? '').includes('text/event-stream') && method === 'tools/call' && isStreamedTool(params?.name);
+}
+
+/** What this file reads of a JSON-RPC message; of a batch, nothing. */
+type Message = { id?: unknown; method?: unknown; params?: { name?: unknown; requestId?: unknown } };
+
 // ── The server ──────────────────────────────────────────
 
 async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -186,7 +246,12 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     return;
   }
   const headers = clientHeaders(req);
-  if (!(await tokenUsable(token, headers))) {
+  const usable = await tokenUsable(token, headers);
+  if (usable === 'unknown') {
+    json(res, 503, { error: 'temporarily_unavailable', error_description: 'Grupr cannot check the sign-in right now; try again in a few seconds.' }, { 'Retry-After': '5' });
+    return;
+  }
+  if (!usable) {
     unauthorized(res, 'invalid_token', 'The access token is invalid, expired or revoked');
     return;
   }
@@ -201,17 +266,63 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     }
   }
 
+  if (req.method === 'GET' && stopping.signal.aborted) {
+    json(res, 503, { error: 'temporarily_unavailable', error_description: 'Grupr is restarting; connect again.' }, { Connection: 'close' });
+    return;
+  }
+
+  const message: Message = body && typeof body === 'object' ? body : {};
+  const sid = sessionId(req);
+  if (message.method === 'initialize') res.setHeader('Mcp-Session-Id', randomUUID());
+  if (message.method === 'notifications/cancelled' && sid) running.get(callKey(token, sid, message.params?.requestId))?.();
+
+  const stream = streamed(req, message);
   const mcp = createServer();
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
-    enableJsonResponse: true,
+    enableJsonResponse: !stream,
+    ...(stream ? { keepAliveMs: STREAM_KEEP_ALIVE_MS } : {}),
   });
-  res.on('close', () => {
+  // Also when the client hangs up: closing aborts the call, and with it the
+  // api wait it holds open.
+  const close = () => {
     void transport.close();
     void mcp.close();
-  });
+  };
+  res.on('close', close);
+  if (req.method === 'GET') {
+    // The stream a client keeps open beside its calls has no answer to wait
+    // for; left open it would hold up the end of this process.
+    const end = () => {
+      close();
+      res.end();
+    };
+    stopping.signal.addEventListener('abort', end, { once: true });
+    res.on('close', () => stopping.signal.removeEventListener('abort', end));
+  }
+  if (sid && message.method && (typeof message.id === 'string' || typeof message.id === 'number')) {
+    const key = callKey(token, sid, message.id);
+    // A cancelled request gets no answer, only an end to its response.
+    const cancel = () => {
+      close();
+      if (!res.headersSent) res.writeHead(202);
+      res.end();
+    };
+    running.set(key, cancel);
+    res.on('close', () => {
+      if (running.get(key) === cancel) running.delete(key);
+    });
+  }
   await mcp.connect(transport);
-  await runWithSession(newSession(token, headers), () => transport.handleRequest(req, res, body));
+  const session = newSession(token, headers, {
+    clientInstance: sid ? `hosted-${sid}` : undefined,
+    inboxWaitSeconds: stream ? INBOX_WAIT_SECONDS : Math.min(MAX_WAIT_SECONDS, INBOX_WAIT_SECONDS),
+    stopping: stopping.signal,
+    // The next request is checked with the api again, and gets the 401 that
+    // has the client sign in.
+    signedOut: () => verdicts.delete(hashed(token)),
+  });
+  await runWithSession(session, () => transport.handleRequest(req, res, body));
 }
 
 const server = createHttpServer((req, res) => {
@@ -221,8 +332,8 @@ const server = createHttpServer((req, res) => {
     else res.end();
   });
 });
-// A waiting tool call holds the request open for up to GRUPR_MAX_WAIT_SECONDS;
-// give the socket room beyond that.
+// How long a client may take to send its request. It does not limit the
+// answer, so a wait, streamed or not, needs no more than this.
 server.requestTimeout = 330_000;
 server.headersTimeout = 65_000;
 server.keepAliveTimeout = 75_000;
@@ -235,7 +346,11 @@ server.listen(PORT, HOST, () => {
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, () => {
+    // The open waits answer "call again" at once and the GET streams end;
+    // then the connections close.
+    stopping.abort();
     server.close(() => process.exit(0));
+    setInterval(() => server.closeIdleConnections(), 100).unref();
     setTimeout(() => process.exit(0), 5000).unref();
   });
 }
