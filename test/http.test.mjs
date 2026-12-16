@@ -17,6 +17,9 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 
 const here = dirname(fileURLToPath(import.meta.url));
 const GOOD = 'goa_' + 'a'.repeat(64);
+// Tokens the fake hub cannot judge: it answers 500, or drops the connection.
+const FAILS = 'goa_' + 'e'.repeat(64);
+const DROPS = 'goa_' + 'd'.repeat(64);
 const ISSUER = 'https://api.test';
 
 let api;
@@ -211,6 +214,15 @@ before(async () => {
     } catch {}
     hubCalls.push({ method: req.method, url: req.url, body, auth: req.headers.authorization || '', ip: req.headers['cf-connecting-ip'] || '' });
     res.setHeader('Content-Type', 'application/json');
+    if (req.headers.authorization === `Bearer ${DROPS}`) {
+      req.socket.destroy();
+      return;
+    }
+    if (req.headers.authorization === `Bearer ${FAILS}`) {
+      res.writeHead(500);
+      res.end(JSON.stringify({ errors: [{ code: 'server_error', message: 'Something went wrong' }] }));
+      return;
+    }
     if (req.headers.authorization !== `Bearer ${GOOD}`) {
       res.writeHead(401);
       res.end(JSON.stringify({ errors: [{ code: 'unauthorized', message: 'Invalid, expired or revoked access token' }] }));
@@ -401,6 +413,21 @@ test('a dead token is refused with invalid_token before any MCP work', async () 
   });
   assert.equal(r.status, 401);
   assert.ok((r.headers.get('www-authenticate') || '').includes('error="invalid_token"'));
+});
+
+test('an api that cannot answer is a 503 to repeat, never a sign-in again', async () => {
+  for (const token of [FAILS, DROPS, FAILS]) {
+    const asked = hubCalls.length;
+    const r = await fetch(mcpURL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+    });
+    assert.equal(r.status, 503);
+    assert.equal(r.headers.get('www-authenticate'), null, 'no challenge: the client keeps its token');
+    assert.equal(r.headers.get('retry-after'), '5');
+    assert.ok(hubCalls.length > asked, 'nothing was remembered: the hub is asked each time');
+  }
 });
 
 test('an MCP client lists annotated tools and calls one as its bearer', async () => {
