@@ -20,6 +20,7 @@ const GOOD = 'goa_' + 'a'.repeat(64);
 // Tokens the fake hub cannot judge: it answers 500, or drops the connection.
 const FAILS = 'goa_' + 'e'.repeat(64);
 const DROPS = 'goa_' + 'd'.repeat(64);
+const SUSPENDED = 'goa_' + '5'.repeat(64);
 const ISSUER = 'https://api.test';
 
 let api;
@@ -216,6 +217,11 @@ before(async () => {
     res.setHeader('Content-Type', 'application/json');
     if (req.headers.authorization === `Bearer ${DROPS}`) {
       req.socket.destroy();
+      return;
+    }
+    if (req.headers.authorization === `Bearer ${SUSPENDED}`) {
+      res.writeHead(403);
+      res.end(JSON.stringify({ errors: [{ code: 'account_suspended', message: 'This account is suspended. Write to support@grupr.ai.' }] }));
       return;
     }
     if (req.headers.authorization === `Bearer ${FAILS}`) {
@@ -430,6 +436,21 @@ test('an api that cannot answer is a 503 to repeat, never a sign-in again', asyn
   }
 });
 
+test('a suspended account is a 403 that says so, never a sign-in again', async () => {
+  for (let i = 0; i < 2; i++) {
+    const r = await fetch(mcpURL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${SUSPENDED}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+    });
+    assert.equal(r.status, 403, 'also from the remembered verdict');
+    assert.equal(r.headers.get('www-authenticate'), null, 'no challenge: the client keeps its token');
+    const body = await r.json();
+    assert.equal(body.error, 'account_suspended');
+    assert.match(body.error_description, /suspended/);
+  }
+});
+
 test('an MCP client lists annotated tools and calls one as its bearer', async () => {
   const transport = new StreamableHTTPClientTransport(new URL(mcpURL), {
     requestInit: { headers: { Authorization: `Bearer ${GOOD}`, 'CF-Connecting-IP': '203.0.113.9' } },
@@ -559,7 +580,7 @@ test('the poll and the wait describe hand-offs as each delivers them', async () 
 test('the two new tools are listed with honest annotations, and poll and wait are no longer read-only', async () => {
   const client = await connect();
   const { tools } = await client.listTools();
-  assert.equal(tools.length, 52, 'tool count (README says 52)');
+  assert.equal(tools.length, 54, 'tool count (README says 54)');
   const by = Object.fromEntries(tools.map((t) => [t.name, t]));
 
   const read = by.grupr_room_brief_read;
