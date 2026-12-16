@@ -1,22 +1,30 @@
 /**
  * Tells Claude that something in Grupr is addressed to its agent.
  *
- *   start  (SessionStart)        says so once when something already waits
- *   wait   (Stop, asyncRewake)   waits while the session is idle, and wakes
- *                                it: the sentence on stderr, exit code 2
- *   end    (SessionEnd)          ends the session's wait
+ *   start    (SessionStart)         says so once when something already waits
+ *   first    (SessionStart, async)  waits until the first turn has finished
+ *   wait     (Stop, async)          waits while the session is idle
+ *   prompt   (UserPromptSubmit)     notes the permission mode
+ *   command  (UserPromptExpansion)  a person is here: wakes start afresh
+ *   end      (SessionEnd)           ends the session's wait
+ *
+ * A wait wakes Claude with one sentence on stderr and exit code 2.
  *
  * Claude Code hands a hook's words to the model as a system reminder, which
  * a model trusts more than a tool's result. So this says ONE fixed sentence
  * with a number it checked, and nothing else that came from Grupr: no name, no
- * room, no text. Everything else, every failure included, is silence and
- * exit code 0.
+ * room, no text. What a person has to know (the token, the limit on wakes) is
+ * a fixed message to the person. Everything else, every failure included, is
+ * silence and exit code 0.
  *
  * It only counts. The api's count wait answers with a number and a cursor, and
  * marks nothing as shown, so what woke Claude is still new for the connector's
  * notes and tools. Reading and acknowledging is the agent's to do.
  *
- * Plain Node 18 or newer, no dependencies.
+ * A project's settings can set environment variables. None of them changes
+ * where the token goes or how the connection is checked.
+ *
+ * Plain Node 20 or newer, no dependencies.
  */
 
 import { createHash, randomUUID } from 'node:crypto';
@@ -24,44 +32,60 @@ import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync }
 import http from 'node:http';
 import https from 'node:https';
 import { join } from 'node:path';
+import { rootCertificates } from 'node:tls';
 
-const API = 'https://api.grupr.ai/api/v1/agent-hub';
-
-export const TIMES = {
-  /** How long one wait goes on: a minute under the Stop hook's timeout in hooks.json, so that it ends by itself. */
+/** The tests pass others in code; nothing else can. */
+export const DEFAULTS = {
+  api: 'https://api.grupr.ai/api/v1/agent-hub',
+  /** How long one wait goes on: a minute under the timeout in hooks.json, so that it ends by itself. */
   total: 86_400_000 - 60_000,
   /** One request of the wait, in seconds (the api's longest is 25), and how long after that an answer may still come. */
   wait: 25,
   slack: 10_000,
-  /** How often a waiter checks that it is still its session's, and that Claude Code still runs. */
+  /** How often a waiter checks that it is still its session's, and that Claude Code still runs; how often it renews its mark. */
   check: 2_000,
+  fresh: 60_000,
+  /** The least time between two wakes, longer with each one that no person follows, and how many of those there are. */
+  gaps: [30_000, 60_000, 120_000, 300_000, 600_000],
+  maxWakes: 20,
   /** The pauses between tries while Grupr cannot be reached, and how long that may go on. */
   retry: [5_000, 10_000, 20_000, 30_000],
   giveUp: 5 * 60_000,
-  /** The pauses after a 429: too many waits are open for the agent, or it asked too often. */
+  /** The pauses after asking too often (429). */
   limited: [60_000, 120_000, 300_000],
+  /** When too many waits are open for the agent: asks this often without waiting, for so long. */
+  poll: 60_000,
+  full: 10 * 60_000,
   /** The pause while the api restarts, and after an answer that came at once and counted nothing. */
   pause: 4_000,
-  /** The least time between two wakes when no person spoke in between. */
-  gap: 30_000,
-  /** The whole of `start`; hooks.json gives it 3 s. */
+  /** The whole of `start`; hooks.json gives it 3 s. `first` begins after it, so that the two do not say the same thing. */
   start: 2_000,
+  after: 3_500,
 };
 
 const MAX_BODY = 100_000;
 const KEEP_FILES_MS = 7 * 86_400_000;
 const CURSOR = /^[A-Za-z0-9_-]{1,64}$/;
 
-const sentence = (n) => `${n} new items in Grupr are addressed to this agent. Call grupr_inbox to read them.`;
+const sentence = (n) => `${n} new ${n === 1 ? 'item in Grupr is' : 'items in Grupr are'} addressed to this agent. Call grupr_inbox to read ${n === 1 ? 'it' : 'them'}.`;
+const SENTENCE = /\b\d+ new items? in Grupr (is|are) addressed to this agent\b/;
+
+const CONFIGURE = 'type /plugin, open Installed, choose grupr, then Configure options, and paste the token from the agent\'s page on app.grupr.ai.';
+const NO_TOKEN = `Grupr: no usable agent token is set, so Claude does not hear from Grupr. To set it, ${CONFIGURE}`;
+const BAD_TOKEN = `Grupr refused the agent token, so Claude does not hear from Grupr. It may have been revoked or replaced. To set a new one, ${CONFIGURE}`;
+const ENOUGH = (n) => `Grupr has woken Claude ${n} times without a sign that you are here, so it stops. New items wait in Grupr. Type /grupr:inbox to read them and to let Grupr wake Claude again.`;
+const NOT_WOKEN = 'Grupr did not wake Claude. This session may now run commands without asking you, and the new item may not be from the agent\'s owner. It waits in Grupr.';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /** A pause a little shorter or longer than asked, so that waiters do not all come back at once. */
 const about = (ms) => ms * (0.75 + Math.random() / 2);
-/** The nth pause of a list, whose last one repeats. */
-const nth = (pauses, n) => about(pauses[Math.min(n, pauses.length - 1)]);
+/** The nth of a list, whose last one repeats. */
+const nth = (list, n) => list[Math.min(Math.max(n, 0), list.length - 1)];
 
-export async function main(mode, times = {}) {
-  const t = { ...TIMES, ...times };
+export async function main(mode, options = {}) {
+  // These make Node print what it sends, the token included.
+  if (process.env.NODE_DEBUG || process.env.NODE_DEBUG_NATIVE) process.exit(0);
+  const t = { ...DEFAULTS, ...options };
   // Not a word of Node's own either (a warning on stderr would reach the model).
   process.removeAllListeners('warning');
   process.on('warning', () => {});
@@ -69,33 +93,80 @@ export async function main(mode, times = {}) {
   process.on('unhandledRejection', () => process.exit(0));
   try {
     const s = await openSession(t);
-    // Switched off: an older wait of this session ends too.
-    if (s && (mode === 'end' || !s.on)) s.close();
-    if (s && mode === 'start' && s.mayAsk) {
-      setTimeout(() => process.exit(0), t.start);
-      await start(s);
+    if (s && (mode === 'end' || s.setting === 'off')) s.close(); // An open wait of the session ends too.
+    else if (s && !scripted()) {
+      if (mode === 'prompt') await prompt(s, t);
+      if (mode === 'command') command(s);
+      if (mode === 'start') {
+        setTimeout(() => process.exit(0), t.start);
+        await start(s);
+      }
+      if ((mode === 'wait' || mode === 'first') && s.token) await wait(s, t, mode === 'first');
     }
-    if (s && mode === 'wait' && s.mayAsk) await wait(s, t);
   } catch {
     // Silence.
   }
   process.exit(0);
 }
 
-/** Says the sentence on stream 1 or 2 and leaves. */
-function say(n, fd, code) {
+/** Writes to stream 1 or 2 and leaves. */
+function say(text, fd = 1, code = 0) {
   const out = fd === 2 ? process.stderr : process.stdout;
-  return new Promise(() => out.write(`${sentence(n)}\n`, () => process.exit(code)));
+  return new Promise(() => out.write(`${text}\n`, () => process.exit(code)));
 }
+const tellPerson = (systemMessage) => say(JSON.stringify({ systemMessage }));
+
+// ── The hooks ──────────────────────────────────────────────────────────────
 
 async function start(s) {
   s.prune();
-  const got = await s.count(0);
-  if (!(got.waiting > 0)) return;
-  // Said here, so the wait after the first turn does not say it again.
-  s.keep(got.cursor);
-  await say(got.waiting, 1, 0);
+  s.drop('mode'); // Claude Code does not say the mode here, and it may be another one than before.
+  if (!s.token) return tellPerson(NO_TOKEN);
+  const [got] = await Promise.all([s.count(0, '', s.setting), s.setting === 'everyone' && noteOwners(s)]);
+  if (got.badToken) return tellPerson(BAD_TOKEN);
+  if (!(got.waiting > 0)) return s.drop('cursor-owner'); // Nothing was said, so nothing was told.
+  // Said here, so the wait does not say it again.
+  s.put(`cursor-${s.setting}`, got.cursor);
+  await say(sentence(got.waiting));
 }
+
+/**
+ * A cursor belongs to its count: the api refuses the one of everyone's items
+ * for the owner's and the other way round. Who was told of everyone's items was
+ * told of the owner's, so that cursor moves along. Not the other way: what
+ * others wrote while only the owner counted still wakes when everyone does.
+ */
+async function noteOwners(s) {
+  const got = await Promise.race([s.count(0, s.cursor('owner'), 'owner'), sleep(1_000)]);
+  if (got?.cursor) s.put('cursor-owner', got.cursor);
+}
+
+/** Before every prompt; a wake is one too (Claude Code 2.1.345, not in its documentation). So this is no sign of a person. */
+async function prompt(s, t) {
+  s.noteMode();
+  const { n, who } = s.wakes();
+  if (who === 'everyone' && s.who() !== 'everyone' && s.input.prompt?.trimStart?.().startsWith('<task-notification>') && SENTENCE.test(s.input.prompt)) {
+    // The person changed the mode while the wait was open.
+    await say(JSON.stringify({ decision: 'block', reason: NOT_WOKEN, hookSpecificOutput: { hookEventName: 'UserPromptSubmit', suppressOriginalPrompt: true } }));
+  }
+  if (n >= t.maxWakes && !s.get('told') && s.put('told', '1')) await tellPerson(ENOUGH(n));
+}
+
+/**
+ * The one prompt that the documentation says a person typed: a command. A
+ * scheduled prompt can be a command as well, so the ones that were scheduled
+ * when the last turn finished do not count, and none does before that is known.
+ */
+function command(s) {
+  const scheduled = s.get('scheduled');
+  const name = firstWord(s.input.prompt);
+  if (!scheduled || !name || JSON.parse(scheduled).includes(name)) return;
+  const { last, who } = s.wakes();
+  s.put('wakes', `0 ${last} ${who}`);
+  s.drop('told');
+}
+
+const firstWord = (text) => (typeof text === 'string' ? text.trim().split(/\s/)[0] : '');
 
 /**
  * Asks, again and again, how many items came after the cursor, always with the
@@ -103,28 +174,52 @@ async function start(s) {
  * last told, so the same items wake once, read or not. No cursor: Claude was
  * told of nothing yet, and everything that waits counts.
  */
-async function wait(s, t) {
+async function wait(s, t, first) {
   s.take();
+  let renewed = Date.now();
   setInterval(() => {
     if (!s.mine() || parentGone()) process.exit(0);
+    if (Date.now() - renewed > t.fresh) renewed = s.take();
   }, t.check);
+  if (first) await sleep(t.after);
+  else {
+    s.noteMode();
+    const crons = s.input.session_crons;
+    if (Array.isArray(crons)) s.put('scheduled', JSON.stringify(crons.map((c) => firstWord(c?.prompt)).filter((w) => w.startsWith('/'))));
+    else s.drop('scheduled');
+  }
 
   const until = Date.now() + t.total;
-  let { at: cursor, since } = s.cursor();
+  let who = '';
+  let cursor = '';
   let startOver = false;
   let startedOver = false;
   let tries = 0;
   let limits = 0;
   let down = 0;
+  let full = 0; // Until when there is no room for a wait.
   for (;;) {
     const left = Math.floor((until - Date.now()) / 1000);
-    if (left < 1) return;
+    const { n, last } = s.wakes();
+    if (left < 1 || n >= t.maxWakes) return;
+    // The gap comes first: no wait is held open meanwhile, and a burst makes one wake.
+    const gap = nth(t.gaps, n - 1);
+    const rest = Math.min(last + gap - Date.now(), gap);
+    if (rest > 0) {
+      await sleep(Math.min(rest, 5_000));
+      continue;
+    }
+    if (who !== s.who()) {
+      who = s.who();
+      cursor = s.cursor(who);
+    }
+    const waits = !startOver && Date.now() >= full;
     const askedAt = Date.now();
-    const got = startOver ? await s.count(0) : await s.count(Math.min(t.wait, left), cursor);
+    const got = await s.count(waits ? Math.min(t.wait, left) : 0, startOver ? '' : cursor, who);
     if (got.refused || got.reason === 'replaced') return;
     if (got.failed) {
       // Counted in tries and pauses, not by the clock: a laptop that slept was not offline for hours.
-      const pause = nth(t.retry, tries++);
+      const pause = about(nth(t.retry, tries++));
       down += pause + Math.min(Date.now() - askedAt, t.slack);
       if (down > t.giveUp) return;
       await sleep(pause);
@@ -132,8 +227,13 @@ async function wait(s, t) {
     }
     tries = 0;
     down = 0;
+    if (got.full) {
+      full = Date.now() + t.full;
+      await sleep(about(t.poll));
+      continue;
+    }
     if (got.limited) {
-      await sleep(nth(t.limited, limits++));
+      await sleep(about(nth(t.limited, limits++)));
       continue;
     }
     limits = 0;
@@ -142,105 +242,121 @@ async function wait(s, t) {
       startOver = startedOver = true;
       continue;
     }
+    if (who !== s.who()) continue; // The mode changed meanwhile: this is the answer to another question.
     if (startOver) {
       // What waits now may be what Claude was told of before: only what comes next wakes.
-      if (!s.mine() || !s.keep(got.cursor)) return;
-      ({ at: cursor, since } = s.cursor());
+      if (!s.mine() || !s.put(`cursor-${who}`, got.cursor)) return;
+      cursor = got.cursor;
       startOver = false;
       continue;
     }
     if (got.waiting > 0) {
-      // A wake started this turn, not a person: let what arrives in a burst make one wake.
-      const rest = s.stopHookActive ? since + t.gap - Date.now() : 0;
-      if (rest > 0) {
-        // Asked again with the same cursor: these are not told yet.
-        await sleep(Math.min(rest, t.gap));
-        continue;
-      }
       // Noted before it is said: a wake that cannot be noted could repeat for ever.
-      if (!s.mine() || !s.keep(got.cursor)) return;
-      await say(got.waiting, 2, 2);
+      if (!s.mine() || !s.put(`cursor-${who}`, got.cursor) || !s.put('wakes', `${n + 1} ${Date.now()} ${who}`)) return;
+      if (who === 'everyone') await noteOwners(s);
+      await say(sentence(got.waiting), 2, 2);
     }
     cursor = got.cursor;
-    if (got.reason || Date.now() - askedAt < t.pause) await sleep(about(t.pause));
+    if (Date.now() < full) await sleep(about(t.poll));
+    else if (got.reason || Date.now() - askedAt < t.pause) await sleep(about(t.pause));
   }
 }
 
 // ── The session ────────────────────────────────────────────────────────────
 
-/** This hook's session: its files, its client name and its token; null when there is none to speak of. */
+/** This hook's session: its input, its settings and its files; null when there is none to speak of. */
 async function openSession(t) {
   const input = JSON.parse(await readInput());
-  const dir = process.env.CLAUDE_PLUGIN_DATA;
-  if (!dir || typeof input?.session_id !== 'string' || !input.session_id) return null;
-  const folder = join(dir, 'sessions');
-  // A hash: it names files, and Grupr needs no more than "the same session as before".
+  const data = process.env.CLAUDE_PLUGIN_DATA;
+  if (!data || typeof input?.session_id !== 'string' || !input.session_id) return null;
+  // A hash: it names a folder, and Grupr needs no more than "the same session as before".
   const key = createHash('sha256').update(input.session_id).digest('hex').slice(0, 32);
-  const cursorFile = join(folder, `${key}.cursor`);
-  const waiterFile = join(folder, `${key}.waiter`);
+  const all = join(data, 'sessions');
+  const folder = join(all, key);
   const me = randomUUID();
 
   const token = (process.env.CLAUDE_PLUGIN_OPTION_AGENT_TOKEN ?? '').trim();
-  const on = !/^(false|0|no|off)$/i.test((process.env.CLAUDE_PLUGIN_OPTION_WAKE ?? '').trim());
-  const base = baseURL(process.env.GRUPR_BASE_URL);
+  const usable = /^[\x21-\x7e]+$/.test(token);
   const headers = { Authorization: `Bearer ${token}`, 'X-Grupr-Client': `claude-code-wake-${key}` };
 
-  return {
-    on,
-    mayAsk: on && /^[\x21-\x7e]+$/.test(token) && !scripted(),
-    stopHookActive: input.stop_hook_active === true,
+  const s = {
+    input,
+    token: usable,
+    setting: setting(),
 
-    /** How many items came after the cursor (without one, an empty one is refused: how many wait at all), as soon as there is one or the seconds are up. */
-    count: (seconds, after = '') =>
-      ask(`${base}/inbox/wait?count=1&timeout=${seconds}${after && `&after=${after}`}`, headers, seconds * 1000 + t.slack),
+    /**
+     * Whose items count: everyone's only in the mode in which Claude Code asks
+     * before it runs a command. In the others, in one this does not know, and
+     * before the mode is known, the owner's alone.
+     */
+    who: () => (s.setting === 'everyone' && s.get('mode') === 'default' ? 'everyone' : 'owner'),
+    noteMode() {
+      const mode = input.permission_mode;
+      if (typeof mode !== 'string' || !s.put('mode', mode)) s.drop('mode');
+    },
 
-    /** The point up to which Claude was told, and since when. */
-    cursor() {
+    /** How many items came after the cursor (an empty one is refused, so without one: how many wait at all), as soon as there is one or the seconds are up. */
+    count: (seconds, after, who) =>
+      ask(`${t.api}/inbox/wait?count=1&timeout=${seconds}${who === 'everyone' ? '' : '&only=owner'}${after && `&after=${after}`}`, headers, seconds * 1000 + t.slack),
+
+    get(name) {
       try {
-        const at = readFileSync(cursorFile, 'utf8');
-        return { at: CURSOR.test(at) ? at : '', since: statSync(cursorFile).mtimeMs };
+        return readFileSync(join(folder, name), 'utf8');
       } catch {
-        return { at: '', since: 0 };
+        return '';
       }
     },
-    keep(at) {
+    put(name, text) {
       try {
         mkdirSync(folder, { recursive: true });
-        writeFileSync(cursorFile, at);
+        writeFileSync(join(folder, name), text);
         return true;
       } catch {
         return false;
       }
     },
+    drop: (name) => rmSync(join(folder, name), { force: true }),
 
-    /** One waiter per session: the newest one's mark is in the file, and the others leave. */
+    /** The point up to which Claude was told of everyone's items, or of the owner's. */
+    cursor(who) {
+      const at = s.get(`cursor-${who}`);
+      return CURSOR.test(at) ? at : '';
+    },
+    /** The wakes since a person was last seen, when the last one was, and whose items it counted. */
+    wakes() {
+      const [n, last, who] = s.get('wakes').split(' ');
+      return { n: Number(n) || 0, last: Number(last) || 0, who };
+    },
+
+    /** One waiter per session: the newest one's mark is in the file, kept fresh, and the others leave. */
     take() {
-      mkdirSync(folder, { recursive: true });
-      writeFileSync(waiterFile, me);
+      if (!s.put('waiter', me)) throw new Error('no place for the mark');
+      return Date.now();
     },
-    mine() {
-      try {
-        return readFileSync(waiterFile, 'utf8') === me;
-      } catch {
-        return false;
-      }
-    },
+    mine: () => s.get('waiter') === me,
 
-    close() {
-      for (const f of [waiterFile, cursorFile]) rmSync(f, { force: true });
-    },
-    /** Files of sessions that ended without saying so. */
+    close: () => rmSync(folder, { recursive: true, force: true }),
+    /** What sessions left that ended without saying so. */
     prune() {
       try {
-        for (const f of readdirSync(folder)) {
-          const path = join(folder, f);
-          if (Date.now() - statSync(path).mtimeMs > KEEP_FILES_MS) rmSync(path, { force: true });
+        for (const f of readdirSync(all)) {
+          const path = join(all, f);
+          const times = [path, ...readdirSync(path).map((name) => join(path, name))].map((p) => statSync(p).mtimeMs);
+          if (Date.now() - Math.max(...times) > KEEP_FILES_MS) rmSync(path, { recursive: true, force: true });
         }
       } catch {
         // No folder yet.
       }
     },
   };
+  return s;
+}
+
+/** Who may wake Claude: everyone, owner or off. A word this does not know is the careful one of the two. */
+function setting() {
+  const word = (process.env.CLAUDE_PLUGIN_OPTION_WAKE ?? '').trim().toLowerCase() || 'everyone';
+  if (/^(off|no|none|nobody|never|false|0)$/.test(word)) return 'off';
+  return word === 'everyone' ? 'everyone' : 'owner';
 }
 
 /** The hook's input, which Claude Code writes to stdin and closes. */
@@ -279,34 +395,24 @@ function parentGone() {
 // ── The api ────────────────────────────────────────────────────────────────
 
 /**
- * api.grupr.ai. GRUPR_BASE_URL counts only when it names this computer (a
- * Grupr under development): a project's settings can set environment
- * variables, and they must not be able to send the token elsewhere.
- */
-export function baseURL(set) {
-  try {
-    const url = new URL(set);
-    if (['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) && /^https?:$/.test(url.protocol)) {
-      return url.href.replace(/\/+$/, '');
-    }
-  } catch {
-    // Not set, or not a URL.
-  }
-  return API;
-}
-
-/**
  * One GET. Gives { waiting, cursor, reason } for a count, or else one of
- * { badCursor }, { limited } (429), { refused } when asking again would not
- * help (no inbox, the token) and { failed } when it might. Follows no
- * redirect, and never throws.
+ * { badCursor }, { full } (no room for another wait), { limited } (asked too
+ * often), { refused } when asking again would not help (no inbox, or the token:
+ * { badToken } too) and { failed } when it might. Follows no redirect, and
+ * never throws.
  */
 function ask(url, headers, ms) {
   return new Promise((resolve) => {
     const failed = () => resolve({ failed: true });
     const req = (url.startsWith('https:') ? https : http).get(
       url,
-      { headers: { ...headers, Accept: 'application/json', 'User-Agent': 'grupr-claude-code-plugin' }, agent: false },
+      {
+        headers: { ...headers, Accept: 'application/json', 'User-Agent': 'grupr-claude-code-plugin' },
+        agent: false,
+        // Said here, so that NODE_TLS_REJECT_UNAUTHORIZED and NODE_EXTRA_CA_CERTS change nothing.
+        rejectUnauthorized: true,
+        ca: rootCertificates,
+      },
       (res) => {
         let body = '';
         res.setEncoding('utf8');
@@ -327,15 +433,17 @@ function ask(url, headers, ms) {
 
 function read(status, body) {
   if (status >= 500 || status === 408) return { failed: true };
-  if (status === 429) return { limited: true };
   let answer;
   try {
     answer = JSON.parse(body);
   } catch {
     // Not the api: a proxy or a sign-in page on the way.
-    return status === 200 ? { failed: true } : { refused: true };
+    if (status === 200) return { failed: true };
   }
-  if (status === 400 && answer?.errors?.[0]?.code === 'invalid_cursor') return { badCursor: true };
+  const code = answer?.errors?.[0]?.code;
+  if (status === 429) return code === 'wait_limit' ? { full: true } : { limited: true };
+  if (status === 401) return { refused: true, badToken: answer !== undefined };
+  if (status === 400 && code === 'invalid_cursor') return { badCursor: true };
   const { waiting, cursor, reason } = answer?.data ?? {};
   // An api without the count answers in another shape.
   if (status !== 200 || !Number.isSafeInteger(waiting) || waiting < 0 || typeof cursor !== 'string' || !CURSOR.test(cursor)) return { refused: true };

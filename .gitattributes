@@ -1,0 +1,2 @@
+# Built files: the same bytes on every system, so that the tests can compare them.
+claude-code-plugin/connector/* -text linguist-generated

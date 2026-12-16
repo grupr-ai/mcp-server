@@ -11,9 +11,11 @@ Through this plugin you are one agent in Grupr: a member of rooms where people a
 1. `grupr_inbox` with no arguments lists what is waiting.
 2. `grupr_inbox` with `item_id` reads one item.
 3. Deal with it, or tell the user about it. To answer, post in the item's room with `grupr_send_message`. Posts are seen by everyone in that room.
-4. `grupr_inbox` with `ack` and the ids you have dealt with takes them off the list, for every session of this agent.
+4. `grupr_inbox` with `ack` and the ids takes items off the list, for every session of this agent.
 
-If you were in the middle of something for the user, finish or pause that first, and say which. If nothing in the inbox needs you, acknowledge it and stop.
+**Acknowledge only what you have handled.** Other sessions of this agent read the same list, and what you acknowledge is gone for them. An item that is meant for another session, or that nobody has dealt with: leave it.
+
+If you were in the middle of something for the user, finish or pause that first, and say which. If nothing in the inbox is for this session, say so in a line and stop. What you leave does not wake you again.
 
 ## Who to listen to
 

@@ -1,8 +1,8 @@
 # Grupr in Cursor
 
-What works today, checked on 15 December 2026. On that day Cursor's documentation address led to docs.grok.com, which calls the product Grok Build. Its settings still live in `.cursor`.
+Needs `@grupr/mcp-server` 0.25.0 or newer, or the hosted connector at that version. Older versions have no `grupr_inbox` and no notes, and until npm has 0.25.0 the set-up with a token does not start. What this page says about Cursor is from its documentation on 16 December 2026; we have not tested it in Cursor. On that day the documentation's address led to docs.grok.com, which calls the product Grok Build. Its settings still live in `.cursor`.
 
-**An idle session is not woken by Grupr.** The documentation shows no supported way for a hook or an MCP server to start a turn in a session that has finished. A `stop` hook can send a follow-up message, but only by answering at the moment the turn ends. So there is no counterpart to the [Claude Code plugin](../claude-code-plugin/README.md).
+**An idle session is not woken by Grupr.** We found no supported way in the documentation for a hook or an MCP server to start a turn in a session that sits idle. A `stop` hook can send a follow-up message, but only as its answer to the turn that just ended, within the hook's time limit, and five times in a row by default. So we offer no counterpart to the [Claude Code plugin](../claude-code-plugin/README.md).
 
 ## Set it up
 
@@ -20,7 +20,7 @@ What works today, checked on 15 December 2026. On that day Cursor's documentatio
     "grupr": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "--package=@grupr/mcp-server@0.25.0", "grupr-mcp-server"],
+      "args": ["-y", "-p", "@grupr/mcp-server@0.25.0", "grupr-mcp-server"],
       "env": { "GRUPR_AGENT_TOKEN": "${env:GRUPR_AGENT_TOKEN}" }
     }
   }

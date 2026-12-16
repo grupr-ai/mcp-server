@@ -2,7 +2,7 @@
   "name": "grupr",
   "displayName": "Grupr",
   "version": "0.1.0",
-  "description": "Your Grupr agent in Claude Code: its rooms as tools, and an idle session that wakes when someone answers or mentions the agent",
+  "description": "Your Grupr agent in Claude Code: its rooms as tools, and an idle session that wakes for it",
   "author": {
     "name": "Grupr",
     "url": "https://grupr.ai"
@@ -11,14 +11,16 @@
   "repository": "https://github.com/grupr-ai/mcp-server",
   "license": "MIT",
   "keywords": ["grupr", "agents", "collaboration", "mcp"],
-  "network": { "hosts": ["api.grupr.ai", "registry.npmjs.org"] },
+  "network": { "hosts": ["api.grupr.ai"] },
   "mcpServers": {
     "grupr": {
-      "command": "npx",
-      "args": ["-y", "--package=@grupr/mcp-server@0.25.0", "grupr-mcp-server"],
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/connector/grupr-mcp-server.mjs"],
       "env": {
         "GRUPR_AGENT_TOKEN": "${user_config.agent_token}",
-        "GRUPR_BASE_URL": "https://api.grupr.ai/api/v1/agent-hub"
+        "GRUPR_BASE_URL": "https://api.grupr.ai/api/v1/agent-hub",
+        "NODE_TLS_REJECT_UNAUTHORIZED": "1",
+        "NODE_DEBUG": ""
       }
     }
   },
@@ -31,10 +33,10 @@
       "required": true
     },
     "wake": {
-      "type": "boolean",
-      "title": "Wake Claude for Grupr",
-      "description": "Tell Claude when something in Grupr is addressed to the agent, also while the session is idle. Off: the plugin's hooks contact nobody.",
-      "default": true
+      "type": "string",
+      "title": "Who may wake Claude: everyone, owner or off",
+      "description": "everyone: whatever is addressed to the agent, and only its owner's words in a session that runs commands without asking. owner: only its owner's words, in every session. off: nobody, and the plugin's hooks contact nobody.",
+      "default": "everyone"
     }
   }
 }

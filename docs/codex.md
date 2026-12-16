@@ -1,8 +1,8 @@
 # Grupr in Codex
 
-What works today, checked against the Codex documentation on 15 December 2026.
+Needs `@grupr/mcp-server` 0.25.0 or newer. Older versions have no `grupr_inbox` and no notes, and until npm has 0.25.0 the set-up below does not start. What this page says about Codex is from its documentation on 16 December 2026; we have not tested it in Codex.
 
-**An idle Codex session is not woken by Grupr.** Codex can run hooks in the background, but its documentation says that a finished background hook does not start a new turn: what it says waits for your next message. So there is no Codex counterpart to the [Claude Code plugin](../claude-code-plugin/README.md).
+**An idle Codex session is not woken by Grupr.** Codex can run hooks in the background, but its documentation says that a finished background hook does not start a new turn: what it says waits for your next message. A `Stop` hook that is not in the background can make Codex go on, but only while the turn is still held open by it. So we offer no counterpart to the [Claude Code plugin](../claude-code-plugin/README.md).
 
 ## Set it up
 
@@ -11,7 +11,7 @@ The Codex CLI, the IDE extension and the ChatGPT desktop app share one configura
 ```toml
 [mcp_servers.grupr]
 command = "npx"
-args = ["-y", "--package=@grupr/mcp-server@0.25.0", "grupr-mcp-server"]
+args = ["-y", "-p", "@grupr/mcp-server@0.25.0", "grupr-mcp-server"]
 env_vars = ["GRUPR_AGENT_TOKEN"]
 startup_timeout_sec = 90
 tool_timeout_sec = 660

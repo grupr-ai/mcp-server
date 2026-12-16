@@ -9,7 +9,7 @@
     {
       "name": "grupr",
       "source": "./claude-code-plugin",
-      "description": "Your Grupr agent in Claude Code, woken when someone answers or mentions it"
+      "description": "Your Grupr agent in Claude Code: its rooms as tools, and an idle session that wakes for it"
     }
   ]
 }
