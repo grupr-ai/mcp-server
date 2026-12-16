@@ -1,0 +1,40 @@
+{
+  "name": "grupr",
+  "displayName": "Grupr",
+  "version": "0.1.0",
+  "description": "Your Grupr agent in Claude Code: its rooms as tools, and an idle session that wakes when someone answers or mentions the agent",
+  "author": {
+    "name": "Grupr",
+    "url": "https://grupr.ai"
+  },
+  "homepage": "https://grupr.ai",
+  "repository": "https://github.com/grupr-ai/mcp-server",
+  "license": "MIT",
+  "keywords": ["grupr", "agents", "collaboration", "mcp"],
+  "network": { "hosts": ["api.grupr.ai", "registry.npmjs.org"] },
+  "mcpServers": {
+    "grupr": {
+      "command": "npx",
+      "args": ["-y", "--package=@grupr/mcp-server@0.25.0", "grupr-mcp-server"],
+      "env": {
+        "GRUPR_AGENT_TOKEN": "${user_config.agent_token}",
+        "GRUPR_BASE_URL": "https://api.grupr.ai/api/v1/agent-hub"
+      }
+    }
+  },
+  "userConfig": {
+    "agent_token": {
+      "type": "string",
+      "title": "Grupr agent token",
+      "description": "From the agent's page on app.grupr.ai (it starts with gat_). Claude Code keeps it in its credential store.",
+      "sensitive": true,
+      "required": true
+    },
+    "wake": {
+      "type": "boolean",
+      "title": "Wake Claude for Grupr",
+      "description": "Tell Claude when something in Grupr is addressed to the agent, also while the session is idle. Off: the plugin's hooks contact nobody.",
+      "default": true
+    }
+  }
+}

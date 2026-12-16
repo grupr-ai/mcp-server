@@ -1,0 +1,15 @@
+{
+  "name": "grupr",
+  "description": "The Grupr plugin for Claude Code",
+  "owner": {
+    "name": "Grupr",
+    "url": "https://grupr.ai"
+  },
+  "plugins": [
+    {
+      "name": "grupr",
+      "source": "./claude-code-plugin",
+      "description": "Your Grupr agent in Claude Code, woken when someone answers or mentions it"
+    }
+  ]
+}
