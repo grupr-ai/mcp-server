@@ -17,7 +17,11 @@
  * The documents are served here too for standalone deployments.
  *
  * Stateless: a fresh Server + transport per request, plain JSON responses,
- * no sessions to lose on restart. Tool calls that wait (
+ * no sessions to lose on restart. An initialize is answered with a random
+ * Mcp-Session-Id, which nothing here stores: whatever well-formed id a client
+ * sends later is passed to the api as the name of that client, so two windows
+ * on one sign-in each hear everything, and a client that sends none works the
+ * same, without a name. It is a label, never a permission. Tool calls that wait (
  * grupr_wait_for_messages) hold the request open; GRUPR_MAX_WAIT_SECONDS caps
  * that below the proxy's cut-off.
  *
@@ -43,7 +47,8 @@
  *                            at most 15000)
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { setMaxListeners } from 'node:events';
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { INBOX_WAIT_SECONDS, KEEP_ALIVE_MS, isStreamedTool } from './inbox.js';
@@ -68,8 +73,10 @@ const STREAM_KEEP_ALIVE_MS = Math.min(15_000, Number(process.env.MCP_KEEP_ALIVE_
 
 const verdicts = new Map<string, { ok: boolean; until: number }>();
 
+const hashed = (token: string) => createHash('sha256').update(token).digest('hex');
+
 async function tokenUsable(token: string, headers: Record<string, string>): Promise<boolean> {
-  const key = createHash('sha256').update(token).digest('hex');
+  const key = hashed(token);
   const now = Date.now();
   const hit = verdicts.get(key);
   if (hit && hit.until > now) return hit.ok;
@@ -110,6 +117,30 @@ function clientHeaders(req: IncomingMessage): Record<string, string> {
     '';
   return ip ? { 'CF-Connecting-IP': ip } : {};
 }
+
+// ── Sessions ────────────────────────────────────────────
+
+const SESSION_HEADER = 'mcp-session-id';
+const SESSION_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+/** The session id a request carries, when it has the form of one given here; '' otherwise. */
+function sessionId(req: IncomingMessage): string {
+  const id = req.headers[SESSION_HEADER];
+  return typeof id === 'string' && SESSION_ID.test(id) ? id : '';
+}
+
+/**
+ * The calls being answered now that can be cancelled, by token, session and
+ * request id: a cancellation arrives as a request of its own. A client
+ * without a session id has none (its ids are not told apart from another
+ * window's); hanging up ends its call all the same.
+ */
+const running = new Map<string, () => void>();
+const callKey = (token: string, session: string, id: unknown) => JSON.stringify([hashed(token), session, id]);
+
+/** Aborts when this process is told to stop: every open wait answers and ends, and every open GET stream ends. */
+const stopping = new AbortController();
+setMaxListeners(0, stopping.signal);
 
 // ── Responses ───────────────────────────────────────────
 
@@ -175,11 +206,12 @@ function readBody(req: IncomingMessage): Promise<unknown> {
  * client that takes text/event-stream. A batch is not: its other answers
  * would wait with it.
  */
-function streamed(req: IncomingMessage, body: unknown): boolean {
-  if (!(req.headers.accept ?? '').includes('text/event-stream')) return false;
-  const { method, params } = (body ?? {}) as { method?: unknown; params?: { name?: unknown } };
-  return method === 'tools/call' && isStreamedTool(params?.name);
+function streamed(req: IncomingMessage, { method, params }: Message): boolean {
+  return (req.headers.accept ?? '').includes('text/event-stream') && method === 'tools/call' && isStreamedTool(params?.name);
 }
+
+/** What this file reads of a JSON-RPC message; of a batch, nothing. */
+type Message = { id?: unknown; method?: unknown; params?: { name?: unknown; requestId?: unknown } };
 
 // ── The server ──────────────────────────────────────────
 
@@ -225,21 +257,62 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     }
   }
 
-  const stream = streamed(req, body);
+  if (req.method === 'GET' && stopping.signal.aborted) {
+    json(res, 503, { error: 'temporarily_unavailable', error_description: 'Grupr is restarting; connect again.' }, { Connection: 'close' });
+    return;
+  }
+
+  const message: Message = body && typeof body === 'object' ? body : {};
+  const sid = sessionId(req);
+  if (message.method === 'initialize') res.setHeader('Mcp-Session-Id', randomUUID());
+  if (message.method === 'notifications/cancelled' && sid) running.get(callKey(token, sid, message.params?.requestId))?.();
+
+  const stream = streamed(req, message);
   const mcp = createServer();
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: !stream,
-    keepAliveMs: STREAM_KEEP_ALIVE_MS,
+    ...(stream ? { keepAliveMs: STREAM_KEEP_ALIVE_MS } : {}),
   });
   // Also when the client hangs up: closing aborts the call, and with it the
   // api wait it holds open.
-  res.on('close', () => {
+  const close = () => {
     void transport.close();
     void mcp.close();
-  });
+  };
+  res.on('close', close);
+  if (req.method === 'GET') {
+    // The stream a client keeps open beside its calls has no answer to wait
+    // for; left open it would hold up the end of this process.
+    const end = () => {
+      close();
+      res.end();
+    };
+    stopping.signal.addEventListener('abort', end, { once: true });
+    res.on('close', () => stopping.signal.removeEventListener('abort', end));
+  }
+  if (sid && message.method && (typeof message.id === 'string' || typeof message.id === 'number')) {
+    const key = callKey(token, sid, message.id);
+    // A cancelled request gets no answer, only an end to its response.
+    const cancel = () => {
+      close();
+      if (!res.headersSent) res.writeHead(202);
+      res.end();
+    };
+    running.set(key, cancel);
+    res.on('close', () => {
+      if (running.get(key) === cancel) running.delete(key);
+    });
+  }
   await mcp.connect(transport);
-  const session = newSession(token, headers, { inboxWaitSeconds: stream ? INBOX_WAIT_SECONDS : Math.min(MAX_WAIT_SECONDS, INBOX_WAIT_SECONDS) });
+  const session = newSession(token, headers, {
+    clientInstance: sid ? `hosted-${sid}` : undefined,
+    inboxWaitSeconds: stream ? INBOX_WAIT_SECONDS : Math.min(MAX_WAIT_SECONDS, INBOX_WAIT_SECONDS),
+    stopping: stopping.signal,
+    // The next request is checked with the api again, and gets the 401 that
+    // has the client sign in.
+    signedOut: () => verdicts.delete(hashed(token)),
+  });
   await runWithSession(session, () => transport.handleRequest(req, res, body));
 }
 
@@ -264,7 +337,11 @@ server.listen(PORT, HOST, () => {
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, () => {
+    // The open waits answer "call again" at once and the GET streams end;
+    // then the connections close.
+    stopping.abort();
     server.close(() => process.exit(0));
+    setInterval(() => server.closeIdleConnections(), 100).unref();
     setTimeout(() => process.exit(0), 5000).unref();
   });
 }

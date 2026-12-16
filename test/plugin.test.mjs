@@ -410,6 +410,21 @@ test('a short gap is waited out: an error, a page that is not the api, a restart
   assert.deepEqual(asked.filter((a) => !a.only).map((a) => a.after), [null, null, null, 'c0-7'], 'the cursor of a restart is kept');
 });
 
+test('a fault of the api\'s (500, 503) says nothing about the token: the wait backs off and goes on', async () => {
+  add({ id: uuid(1) });
+  const faults = [[500, 'server_error'], [503, 'too_slow'], [500, 'unauthorized']].map(([status, code]) => [status, { errors: [{ code, message: 'Could not check the agent token' }] }]);
+  for (const fault of faults) {
+    answer = () => fault;
+    assert.deepEqual(await run('start').done, SILENT, JSON.stringify(fault));
+  }
+  let n = 0;
+  answer = () => faults[n++];
+  const since = Date.now();
+  assert.deepEqual(await run('wait', { options: { retry: [300, 600] } }).done, woke(1));
+  assert.ok(Date.now() - since >= 0.75 * (300 + 600 + 600), 'it spins');
+  assert.equal(asked.filter((a) => a.timeout > 0).length, 4);
+});
+
 test('one waiter for a session: a new one ends the old, and one of them speaks', async () => {
   const old = run('wait');
   await waiting();

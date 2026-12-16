@@ -12,6 +12,7 @@
   "homepage": "https://grupr.ai",
   "bin": {
     "grupr-mcp-server": "dist/index.js",
+    "mcp-server": "dist/index.js",
     "grupr-mcp-http": "dist/http.js"
   },
   "main": "dist/index.js",

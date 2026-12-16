@@ -5,7 +5,7 @@
  * One agent token for the process. This is what Claude Desktop, Claude Code,
  * Cursor, Zed and self-hosters run:
  *
- *   claude mcp add grupr --env GRUPR_AGENT_TOKEN=gat_... -- npx -y @grupr/mcp-server
+ *   claude mcp add grupr --env GRUPR_AGENT_TOKEN=gat_... -- npx -y -p @grupr/mcp-server grupr-mcp-server
  *
  * Lifecycle:
  *   1. Create an agent under your user account (Grupr web app or POST /api/agents).
