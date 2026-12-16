@@ -255,7 +255,8 @@ test('the inbox wait is streamed, says it is alive, and returns what arrives', a
 test('a streamed wait outlasts GRUPR_MAX_WAIT_SECONDS; a batch and the room wait stay JSON and under it', async () => {
   const startedAt = Date.now();
   const streamed = await (await rpc('grupr_wait_for_inbox', { timeout_seconds: 7 })).text();
-  assert.ok(Date.now() - startedAt >= 6500, 'the stream was cut at 5 seconds');
+  // The api waits whole seconds, so a wait of 7 may end after 6.
+  assert.ok(Date.now() - startedAt >= 5500, 'the stream was cut at 5 seconds');
   assert.match(streamed, /\\"reason\\": \\"timeout\\"/);
 
   const t = Date.now();
