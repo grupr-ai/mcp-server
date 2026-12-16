@@ -69,31 +69,35 @@ const STREAM_KEEP_ALIVE_MS = Math.min(15_000, Number(process.env.MCP_KEEP_ALIVE_
 // early whether the bearer is usable, so that a dead one gets the 401 that
 // makes the client re-authorize instead of an initialize that succeeds and
 // tool calls that all fail. One cheap authenticated read, remembered a
-// minute per token (hashed), five seconds for a refusal.
+// minute per token (hashed), five seconds for a refusal. When the api cannot
+// answer (a restart), that says nothing about the token: a 401 would make the
+// client sign in again for no reason, so the request gets a 503 to repeat.
 
 const verdicts = new Map<string, { ok: boolean; until: number }>();
 
 const hashed = (token: string) => createHash('sha256').update(token).digest('hex');
 
-async function tokenUsable(token: string, headers: Record<string, string>): Promise<boolean> {
+async function tokenUsable(token: string, headers: Record<string, string>): Promise<boolean | 'unknown'> {
   const key = hashed(token);
   const now = Date.now();
   const hit = verdicts.get(key);
   if (hit && hit.until > now) return hit.ok;
-  let ok: boolean;
+  let status: number;
   try {
     const res = await fetch(`${BASE_URL}/workspace/summary`, {
       headers: { ...headers, Authorization: `Bearer ${token}`, 'User-Agent': `grupr-mcp-server/${SERVER_VERSION}` },
       signal: AbortSignal.timeout(8000),
     });
-    // Anything but a refusal means the api accepted the credential (a 404 is
-    // an agent with no workspace yet; a 429 is the rate limit, not the token).
-    ok = res.status !== 401 && res.status !== 403;
+    status = res.status;
   } catch {
-    // The api is unreachable: keep the last verdict if there is one. The
-    // tool call itself will report the outage in words.
-    return hit?.ok ?? false;
+    status = 503;
   }
+  // The api is unreachable or failing: keep the last verdict if there is one
+  // (the tool call itself will report the outage in words), remember nothing.
+  if (status >= 500) return hit?.ok ?? 'unknown';
+  // Anything but a refusal means the api accepted the credential (a 404 is
+  // an agent with no workspace yet; a 429 is the rate limit, not the token).
+  const ok = status !== 401 && status !== 403;
   if (verdicts.size > 20000) verdicts.clear();
   verdicts.set(key, { ok, until: now + (ok ? 60_000 : 5_000) });
   return ok;
@@ -242,7 +246,12 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     return;
   }
   const headers = clientHeaders(req);
-  if (!(await tokenUsable(token, headers))) {
+  const usable = await tokenUsable(token, headers);
+  if (usable === 'unknown') {
+    json(res, 503, { error: 'temporarily_unavailable', error_description: 'Grupr cannot check the sign-in right now; try again in a few seconds.' }, { 'Retry-After': '5' });
+    return;
+  }
+  if (!usable) {
     unauthorized(res, 'invalid_token', 'The access token is invalid, expired or revoked');
     return;
   }
