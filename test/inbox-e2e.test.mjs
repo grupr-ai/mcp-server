@@ -454,6 +454,23 @@ test('a token that runs out during a wait ends it with "call again", and the nex
   assert.match(next.headers.get('www-authenticate'), /resource_metadata=/);
 });
 
+test('a server that is told to stop ends the open GET streams and is gone at once', async () => {
+  const url = await hosted({});
+  const child = children.at(-1);
+  const streams = await Promise.all(
+    [crypto.randomUUID(), ''].map((sid) =>
+      fetch(url, { headers: { Accept: 'text/event-stream', Authorization: `Bearer ${token}`, ...(sid ? { 'Mcp-Session-Id': sid } : {}) } }),
+    ),
+  );
+  for (const s of streams) assert.equal(s.headers.get('content-type'), 'text/event-stream');
+  const exit = once(child, 'exit');
+  const startedAt = Date.now();
+  child.send('stop');
+  for (const s of streams) await s.text();
+  await exit;
+  assert.ok(Date.now() - startedAt < 2000, `gone after ${Date.now() - startedAt} ms`);
+});
+
 test('a server that is told to stop answers its open waits and is gone in 4 seconds', async () => {
   const url = await hosted({ GRUPR_MAX_WAIT_SECONDS: '90' });
   const child = children.at(-1);

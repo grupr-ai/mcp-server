@@ -63,6 +63,12 @@ export const NOTE_ABOUT =
 export const NOTE_MAX_ITEMS = 5;
 export const NOTE_MAX_CHARS = 1000;
 export const NOTE_TIMEOUT_MS = 1500;
+/**
+ * The time the api gets for it: past this it answers nothing and marks
+ * nothing shown. Less than NOTE_TIMEOUT_MS by what the way there and back
+ * takes, so an item is not marked shown in a note nobody waited for.
+ */
+export const NOTE_API_MS = 1200;
 export const NOTE_EVERY_MS = 5_000;
 /** How long an api without the inbox is remembered. */
 export const NO_INBOX_MS = 10 * 60_000;
@@ -164,7 +170,7 @@ export class InboxNotes {
     const limit = this.limit;
     try {
       const page = await within(NOTE_TIMEOUT_MS, undefined, async (signal) => {
-        const res = await hub(`/inbox?limit=${limit}`, { signal });
+        const res = await hub(`/inbox?limit=${limit}&max_ms=${NOTE_API_MS}`, { signal });
         if (res.status === 404) this.noInboxUntil = now + NO_INBOX_MS;
         if (!res.ok) {
           await res.body?.cancel();

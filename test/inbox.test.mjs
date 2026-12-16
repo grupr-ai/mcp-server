@@ -112,7 +112,7 @@ test('should even the short form not fit, the note says how many are missing and
   const items = [1, 2, 3, 4, 5].map((i) => ({ id: String(i).repeat(250), kind: 'mention', relationship: 'member' }));
   const notes = new InboxNotes(() => now);
   const hub = async (path) => {
-    const limit = Number(path.split('=')[1]);
+    const limit = Number(new URLSearchParams(path.split('?')[1]).get('limit'));
     asked.push(limit);
     return ok({ items: items.slice(0, limit) });
   };
@@ -134,7 +134,9 @@ test('one read every 5 seconds for a token and client, and tokens never share', 
   const notes = new InboxNotes(() => now);
   const hub = (who) => async (path) => {
     asked.push(who);
-    assert.equal(path, `/inbox?limit=${NOTE_MAX_ITEMS}`);
+    // Less time for the api than the note waits: what comes too late is not marked shown.
+    assert.equal(path, `/inbox?limit=${NOTE_MAX_ITEMS}&max_ms=1200`);
+    assert.ok(1200 < NOTE_TIMEOUT_MS);
     return ok({ items: [owners(1, `for ${who}`)] });
   };
   // A burst of calls at once: one read, one note.

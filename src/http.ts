@@ -138,7 +138,7 @@ function sessionId(req: IncomingMessage): string {
 const running = new Map<string, () => void>();
 const callKey = (token: string, session: string, id: unknown) => JSON.stringify([hashed(token), session, id]);
 
-/** Aborts when this process is told to stop: every open wait answers and ends. */
+/** Aborts when this process is told to stop: every open wait answers and ends, and every open GET stream ends. */
 const stopping = new AbortController();
 setMaxListeners(0, stopping.signal);
 
@@ -257,6 +257,11 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     }
   }
 
+  if (req.method === 'GET' && stopping.signal.aborted) {
+    json(res, 503, { error: 'temporarily_unavailable', error_description: 'Grupr is restarting; connect again.' }, { Connection: 'close' });
+    return;
+  }
+
   const message: Message = body && typeof body === 'object' ? body : {};
   const sid = sessionId(req);
   if (message.method === 'initialize') res.setHeader('Mcp-Session-Id', randomUUID());
@@ -276,6 +281,16 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     void mcp.close();
   };
   res.on('close', close);
+  if (req.method === 'GET') {
+    // The stream a client keeps open beside its calls has no answer to wait
+    // for; left open it would hold up the end of this process.
+    const end = () => {
+      close();
+      res.end();
+    };
+    stopping.signal.addEventListener('abort', end, { once: true });
+    res.on('close', () => stopping.signal.removeEventListener('abort', end));
+  }
   if (sid && message.method && (typeof message.id === 'string' || typeof message.id === 'number')) {
     const key = callKey(token, sid, message.id);
     // A cancelled request gets no answer, only an end to its response.
@@ -322,7 +337,8 @@ server.listen(PORT, HOST, () => {
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, () => {
-    // The open waits answer "call again" at once; then the connections close.
+    // The open waits answer "call again" at once and the GET streams end;
+    // then the connections close.
     stopping.abort();
     server.close(() => process.exit(0));
     setInterval(() => server.closeIdleConnections(), 100).unref();
