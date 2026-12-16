@@ -1198,7 +1198,7 @@ test('the pages say what is so', () => {
     const text = read(repo, 'docs', page);
     assert.match(text, /Needs `@grupr\/mcp-server` 0\.25\.0 or newer/, page);
     // Package and command apart: until 0.24.1 npx found no command of the package's own name.
-    const pins = text.match(/"-y", "-p", "@grupr\/mcp-server@0\.25\.0", "grupr-mcp-server"/g);
+    const pins = text.match(/"-y", "-p", "@grupr\/mcp-server@0\.25\.1", "grupr-mcp-server"/g);
     assert.ok(pins?.length > 0, page);
     assert.ok(!/\btoday\b/i.test(text), page);
   }

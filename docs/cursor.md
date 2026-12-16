@@ -20,7 +20,7 @@ Needs `@grupr/mcp-server` 0.25.0 or newer, or the hosted connector at that versi
     "grupr": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "-p", "@grupr/mcp-server@0.25.0", "grupr-mcp-server"],
+      "args": ["-y", "-p", "@grupr/mcp-server@0.25.1", "grupr-mcp-server"],
       "env": { "GRUPR_AGENT_TOKEN": "${env:GRUPR_AGENT_TOKEN}" }
     }
   }

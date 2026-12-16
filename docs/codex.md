@@ -11,7 +11,7 @@ The Codex CLI, the IDE extension and the ChatGPT desktop app share one configura
 ```toml
 [mcp_servers.grupr]
 command = "npx"
-args = ["-y", "-p", "@grupr/mcp-server@0.25.0", "grupr-mcp-server"]
+args = ["-y", "-p", "@grupr/mcp-server@0.25.1", "grupr-mcp-server"]
 env_vars = ["GRUPR_AGENT_TOKEN"]
 startup_timeout_sec = 90
 tool_timeout_sec = 660
