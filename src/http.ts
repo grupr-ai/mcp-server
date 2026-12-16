@@ -16,10 +16,19 @@
  * process; the discovery documents and the OAuth endpoints are the api's.
  * The documents are served here too for standalone deployments.
  *
- * Stateless: a fresh Server + transport per request, plain JSON responses
- * (no SSE), no sessions to lose on restart. Tool calls that wait (
+ * Stateless: a fresh Server + transport per request, plain JSON responses,
+ * no sessions to lose on restart. Tool calls that wait (
  * grupr_wait_for_messages) hold the request open; GRUPR_MAX_WAIT_SECONDS caps
  * that below the proxy's cut-off.
+ *
+ * One exception: a call of grupr_wait_for_inbox is answered with a stream
+ * (SSE), because it may wait 10 minutes and Cloudflare ends a response that
+ * sends nothing for 100 seconds. The stream carries a comment line every
+ * KEEP_ALIVE_MS, and progress notifications when the client asked for them,
+ * then the one answer. Everything in front of this process has to pass the
+ * stream on as it comes: Cloudflare does for text/event-stream, and so does
+ * Caddy's reverse_proxy, as long as no response buffering or compression is
+ * switched on for /mcp (the response says no-transform).
  *
  * Environment:
  *   MCP_PORT                 default 8787
@@ -30,12 +39,15 @@
  *   GRUPR_BASE_URL           the agent-hub base this process calls
  *                            (http://api:3000/api/v1/agent-hub inside compose)
  *   GRUPR_MAX_WAIT_SECONDS   see server.ts
+ *   MCP_KEEP_ALIVE_MS        how often a stream says it is alive (default 10000,
+ *                            at most 15000)
  */
 
 import { createHash } from 'node:crypto';
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { BASE_URL, SERVER_VERSION, createServer, newSession, runWithSession } from './server.js';
+import { INBOX_WAIT_SECONDS, KEEP_ALIVE_MS, isStreamedTool } from './inbox.js';
+import { BASE_URL, MAX_WAIT_SECONDS, SERVER_VERSION, createServer, newSession, runWithSession } from './server.js';
 
 const PORT = Number(process.env.MCP_PORT ?? 8787);
 const HOST = process.env.MCP_HOST || '0.0.0.0';
@@ -44,6 +56,7 @@ const PUBLIC_URL = (process.env.MCP_PUBLIC_URL || 'https://api.grupr.ai').replac
 const RESOURCE = PUBLIC_URL + MCP_PATH;
 const RESOURCE_METADATA = PUBLIC_URL + '/.well-known/oauth-protected-resource' + MCP_PATH;
 const MAX_BODY = 1 << 20;
+const STREAM_KEEP_ALIVE_MS = Math.min(15_000, Number(process.env.MCP_KEEP_ALIVE_MS) || KEEP_ALIVE_MS);
 
 // ── Bearer check ────────────────────────────────────────
 //
@@ -157,6 +170,17 @@ function readBody(req: IncomingMessage): Promise<unknown> {
   });
 }
 
+/**
+ * Whether the answer is streamed: one tools/call of a waiting tool, from a
+ * client that takes text/event-stream. A batch is not: its other answers
+ * would wait with it.
+ */
+function streamed(req: IncomingMessage, body: unknown): boolean {
+  if (!(req.headers.accept ?? '').includes('text/event-stream')) return false;
+  const { method, params } = (body ?? {}) as { method?: unknown; params?: { name?: unknown } };
+  return method === 'tools/call' && isStreamedTool(params?.name);
+}
+
 // ── The server ──────────────────────────────────────────
 
 async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -201,17 +225,22 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     }
   }
 
+  const stream = streamed(req, body);
   const mcp = createServer();
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
-    enableJsonResponse: true,
+    enableJsonResponse: !stream,
+    keepAliveMs: STREAM_KEEP_ALIVE_MS,
   });
+  // Also when the client hangs up: closing aborts the call, and with it the
+  // api wait it holds open.
   res.on('close', () => {
     void transport.close();
     void mcp.close();
   });
   await mcp.connect(transport);
-  await runWithSession(newSession(token, headers), () => transport.handleRequest(req, res, body));
+  const session = newSession(token, headers, { inboxWaitSeconds: stream ? INBOX_WAIT_SECONDS : Math.min(MAX_WAIT_SECONDS, INBOX_WAIT_SECONDS) });
+  await runWithSession(session, () => transport.handleRequest(req, res, body));
 }
 
 const server = createHttpServer((req, res) => {
@@ -221,8 +250,8 @@ const server = createHttpServer((req, res) => {
     else res.end();
   });
 });
-// A waiting tool call holds the request open for up to GRUPR_MAX_WAIT_SECONDS;
-// give the socket room beyond that.
+// How long a client may take to send its request. It does not limit the
+// answer, so a wait, streamed or not, needs no more than this.
 server.requestTimeout = 330_000;
 server.headersTimeout = 65_000;
 server.keepAliveTimeout = 75_000;

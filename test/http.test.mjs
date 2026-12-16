@@ -532,7 +532,7 @@ test('the poll and the wait describe hand-offs as each delivers them', async () 
 test('the two new tools are listed with honest annotations, and poll and wait are no longer read-only', async () => {
   const client = await connect();
   const { tools } = await client.listTools();
-  assert.equal(tools.length, 50, 'tool count (README says 50)');
+  assert.equal(tools.length, 52, 'tool count (README says 52)');
   const by = Object.fromEntries(tools.map((t) => [t.name, t]));
 
   const read = by.grupr_room_brief_read;
