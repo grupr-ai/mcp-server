@@ -80,16 +80,19 @@ function itemsOf(page: InboxPage | null | undefined): InboxItem[] {
 
 const str = (v: unknown): v is string => typeof v === 'string' && v !== '';
 
-/** The least an item is listed with. */
+/** The least an item is listed with: linked_by too, or the room's lead's match would look like the person's answer. */
 function brief(item: InboxItem): Record<string, unknown> {
-  const { id, kind, relationship } = item;
-  return { id, ...(str(kind) ? { kind } : {}), ...(str(relationship) ? { relationship } : {}) };
+  const { id, kind, relationship, linked_by } = item;
+  return { id, ...(str(kind) ? { kind } : {}), ...(str(relationship) ? { relationship } : {}), ...(str(linked_by) ? { linked_by } : {}) };
 }
 
 /**
  * An item as the note shows it: these fields and no others, so a field the
  * api gains later is not put in front of every agent unasked. The owner's
- * words only when the api says they are the owner's. The names of the room
+ * words only when the api says they are the owner's, and never those of a
+ * post that the room's lead linked to a question (an unrelated "yes" would
+ * stand here as an approval): those are read with the item, behind its
+ * note. The names of the room
  * and of files only on an item of theirs, and as names, apart from the words.
  */
 function forNote(item: InboxItem): Record<string, unknown> {
@@ -101,7 +104,7 @@ function forNote(item: InboxItem): Record<string, unknown> {
   if (str(item.message_id)) out.message_id = item.message_id;
   // collapsed_count is how many earlier ones this item took in.
   if (typeof item.collapsed_count === 'number' && item.collapsed_count > 0) out.count = item.collapsed_count + 1;
-  if (owner && item.text_from === 'owner' && str(item.text)) out.text = item.text;
+  if (owner && item.text_from === 'owner' && item.linked_by !== 'lead' && str(item.text)) out.text = item.text;
   const files = owner && Array.isArray(item.files) ? item.files.filter(str) : [];
   if (files.length > 0) out.file_names = files;
   return out;

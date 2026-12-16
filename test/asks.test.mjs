@@ -3,6 +3,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { inboxNote } from '../dist/inbox.js';
 import { ASK_TOOLS, askHint, askNext, callAskTool, isAskTool } from '../dist/asks.js';
 
 const ID = '7a1c2e3f-4b5d-4c6e-8f90-a1b2c3d4e5f6';
@@ -77,6 +78,16 @@ test('an answer is worth what it is: only the owner\'s own answer is a yes', () 
   }
   assert.match(askNext(ask({ status: 'expired' })), /closed without an answer/);
   assert.match(askNext(ask({ status: 'closed' })), /closed without an answer/);
+});
+
+test('the note on a tool result never shows a lead-linked "yes" as the owner\'s answer', () => {
+  const item = (linked_by) => ({ id: 'i1', kind: 'ask_answer', relationship: 'owner', linked_by, text: 'yes', text_from: 'owner', ask_id: ID });
+  const one = (linked_by) => JSON.parse(inboxNote({ items: [item(linked_by)] }).text).grupr_inbox.items[0];
+  assert.deepEqual(one('lead'), { id: 'i1', kind: 'ask_answer', relationship: 'owner', linked_by: 'lead' });
+  assert.equal(one('person').text, 'yes');
+  // The short form, for an item that does not fit whole, says it too.
+  const long = { ...item('lead'), message_id: 'm'.repeat(5000) };
+  assert.equal(JSON.parse(inboxNote({ items: [long] }).text).grupr_inbox.items[0].linked_by, 'lead');
 });
 
 test('a refusal says what to do next', () => {
