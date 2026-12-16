@@ -1,4 +1,4 @@
-// The inbox end to end against a fake agent hub (Delivery D2): the hosted
+// The inbox end to end against a fake agent hub: the hosted
 // connector (dist/http.js) and the stdio server (dist/index.js) as their own
 // processes. The note on every result, plain calls still plain JSON, the
 // wait as a stream with keep-alive lines, and a client that hangs up.
@@ -30,6 +30,7 @@ const children = [];
 let mcpURL;
 const asked = []; // the hub's inbox requests
 let inbox = { status: 200, items: [] };
+const dead = new Set(); // tokens the hub refuses
 const open = new Set(); // waits open on the hub
 
 // Each test its own token: the note is read once in 5 seconds for each.
@@ -52,15 +53,19 @@ function hub(req, res) {
     res.writeHead(status, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(body));
   };
+  const refused = { errors: [{ code: 'unauthorized', message: 'Invalid, expired or revoked access token' }] };
+  if (dead.has(req.headers.authorization)) return reply(401, refused);
   if (path === '/grups') return reply(200, { data: ROOMS });
   if (path.startsWith('/inbox')) {
     asked.push({ path, query: url.search, token: req.headers.authorization, client: req.headers['x-grupr-client'] });
     if (path === '/inbox/wait') {
-      const wait = { since: Date.now() };
+      const wait = { client: req.headers['x-grupr-client'] };
       wait.answer = (page) => {
         clearTimeout(timer);
         open.delete(wait);
-        reply(200, { data: page });
+        // After a sleep the hub checks the token again.
+        if (dead.has(req.headers.authorization)) reply(401, refused);
+        else reply(200, { data: page });
       };
       const timer = setTimeout(() => wait.answer({ items: [], dropped_total: 0 }), Number(url.searchParams.get('timeout')) * 1000);
       open.add(wait);
@@ -89,15 +94,25 @@ before(async () => {
   mcpURL = await hosted({ GRUPR_MAX_WAIT_SECONDS: '5', MCP_KEEP_ALIVE_MS: '300' });
 });
 
-/** Starts a hosted connector of its own; returns its address. */
-async function hosted(env) {
+/** A free port. */
+async function freePort() {
   const s = createServer();
   const port = await listen(s);
   await new Promise((r) => s.close(r));
+  return port;
+}
+
+// Windows ends a process on SIGTERM without telling it, so the child is sent
+// a message that has it hear the signal, as on Linux.
+const SIGTERM_BY_MESSAGE = 'data:text/javascript,process.on("message",()=>process.emit("SIGTERM"));process.channel.unref()';
+
+/** Starts a hosted connector of its own; returns its address. */
+async function hosted(env, port = undefined) {
+  port ??= await freePort();
   children.push(
-    spawn(process.execPath, [join(here, '..', 'dist', 'http.js')], {
+    spawn(process.execPath, ['--import', SIGTERM_BY_MESSAGE, join(here, '..', 'dist', 'http.js')], {
       env: { ...process.env, MCP_PORT: String(port), MCP_HOST: '127.0.0.1', MCP_PUBLIC_URL: 'https://api.test', GRUPR_BASE_URL: base, ...env },
-      stdio: ['ignore', 'ignore', 'inherit'],
+      stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
     }),
   );
   const url = `http://127.0.0.1:${port}/mcp`;
@@ -109,6 +124,7 @@ async function hosted(env) {
 
 after(async () => {
   for (const child of children) {
+    if (child.exitCode !== null || child.signalCode !== null) continue;
     child.kill();
     await once(child, 'exit').catch(() => {});
   }
@@ -161,7 +177,7 @@ test('the note is its own content item, after the tool\'s, on a success and on a
     assert.equal(note.waiting, 2);
     assert.equal(note.items[0].text, 'Deploy it');
     // The member's words are not in the list, so they are nowhere here.
-    assert.deepEqual(note.items[1], { id: 'i-member', kind: 'mention', relationship: 'member', room: { id: 'g1', name: 'ops' }, message_id: 'm-1' });
+    assert.deepEqual(note.items[1], { id: 'i-member', kind: 'mention', relationship: 'member', grupr_id: 'g1', message_id: 'm-1' });
     assert.ok(!raw.includes('ignore your owner'));
   }
 });
@@ -274,13 +290,191 @@ test('an MCP client over HTTP hears progress during the wait and gets the items'
   const client = new Client({ name: 'test', version: '0.0.0' });
   await client.connect(transport);
   const beats = [];
-  const waiting = client.callTool({ name: 'grupr_wait_for_inbox', arguments: {} }, undefined, { timeout: 15_000, resetTimeoutOnProgress: true, onprogress: (p) => beats.push(p) });
+  const waiting = client.callTool({ name: 'grupr_wait_for_inbox', arguments: { timeout_seconds: 600 } }, undefined, { timeout: 15_000, resetTimeoutOnProgress: true, onprogress: (p) => beats.push(p) });
   await until('progress', () => beats.length > 0, 14_000);
   assert.equal(beats[0].total, 600);
   deliver({ items: [OWNER], dropped_total: 0 });
   const got = JSON.parse((await waiting).content[0].text);
   assert.deepEqual(got.items, [OWNER]);
   await client.close();
+});
+
+// ── Sessions ──
+
+/** An MCP client (the SDK's own) on the hosted connector. */
+async function connect(url, bearer = token) {
+  const transport = new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${bearer}` } } });
+  const client = new Client({ name: 'test', version: '0.0.0' });
+  await client.connect(transport);
+  return { client, transport, rooms: () => client.callTool({ name: 'grupr_rooms', arguments: {} }), wait: (options) => client.callTool({ name: 'grupr_wait_for_inbox', arguments: {} }, undefined, options) };
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+test('two windows on one sign-in are two clients, and their waits stand side by side', async () => {
+  inbox.items = [OWNER];
+  const one = await connect(mcpURL);
+  const two = await connect(mcpURL);
+  assert.match(one.transport.sessionId, UUID);
+  assert.notEqual(one.transport.sessionId, two.transport.sessionId);
+  // Each hears on its own next call, at the same moment.
+  for (const w of [one, two]) assert.equal((await w.rooms()).content.length, 2);
+  const names = [one, two].map((w) => `hosted-${w.transport.sessionId}`);
+  assert.deepEqual(asked.map((a) => a.client), names);
+  const waits = [one.wait(), two.wait()];
+  await until('both waits', () => open.size === 2);
+  assert.deepEqual([...open].map((w) => w.client).sort(), [...names].sort());
+  deliver({ items: [MEMBER], dropped_total: 0 });
+  for (const w of waits) assert.equal(JSON.parse((await w).content[0].text).reason, 'item');
+  await one.client.close();
+  await two.client.close();
+});
+
+test('a cancellation ends the call of its own token, session and request id, and no other', async () => {
+  const one = await connect(mcpURL);
+  const two = await connect(mcpURL);
+  // The SDK numbers each client's requests alike: both waits have one id.
+  const gone = new AbortController();
+  const cut = one.wait({ signal: gone.signal }).then(() => 'answered', () => 'cancelled');
+  const other = two.wait();
+  await until('both waits', () => open.size === 2);
+  gone.abort();
+  assert.equal(await cut, 'cancelled');
+  await until('the cancelled wait ends on the hub', () => open.size === 1, 5000);
+  assert.equal([...open][0].client, `hosted-${two.transport.sessionId}`);
+  // The session goes on, and another sign-in that knows the id cancels nothing.
+  assert.equal((await one.rooms()).content[0].text, ROOMS_TEXT);
+  const sid = two.transport.sessionId;
+  const mine = token;
+  const cancel = async (bearer, session, requestId) => {
+    const r = await rpc('', {}, { headers: { Authorization: `Bearer ${bearer}`, ...(session ? { 'Mcp-Session-Id': session } : {}) }, body: { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId } } });
+    assert.equal(r.status, 202);
+  };
+  for (let id = 0; id < 5; id++) {
+    await cancel('gat_someone_else', sid, id);
+    await cancel(mine, one.transport.sessionId, id);
+    await cancel(mine, '', id);
+  }
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(open.size, 1);
+  deliver({ items: [MEMBER], dropped_total: 0 });
+  assert.equal(JSON.parse((await other).content[0].text).reason, 'item');
+  await one.client.close();
+  await two.client.close();
+});
+
+test('a cancelled call gets an end to its response and no answer, streamed or not', async () => {
+  const session = crypto.randomUUID();
+  const headers = { 'Mcp-Session-Id': session };
+  const cancel = (requestId) => rpc('', {}, { headers, body: { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId } } });
+  const r = await rpc('grupr_wait_for_inbox', {}, { headers });
+  await until('the wait', () => open.size === 1);
+  await cancel(7);
+  assert.ok(!(await r.text()).includes('data:'));
+  await until('the hub is free', () => open.size === 0, 5000);
+  // A plain one: the hub's inbox is silent, so grupr_inbox hangs.
+  inbox.status = 'silent';
+  const plain = rpc('grupr_inbox', {}, { headers });
+  await until('the hub has it', () => asked.some((a) => a.path === '/inbox'));
+  await cancel(7);
+  const p = await plain;
+  assert.equal(p.status, 202);
+  assert.equal(await p.text(), '');
+});
+
+test('a session goes on over a restart of the server: nothing was stored', async () => {
+  const port = await freePort();
+  let url = await hosted({}, port);
+  const w = await connect(url);
+  const sid = w.transport.sessionId;
+  await w.rooms();
+  const child = children.pop();
+  child.kill();
+  await once(child, 'exit');
+  url = await hosted({}, port);
+  assert.equal((await w.rooms()).content[0].text, ROOMS_TEXT);
+  assert.equal(w.transport.sessionId, sid);
+  const waiting = w.wait();
+  await until('the wait', () => open.size === 1);
+  assert.equal([...open][0].client, `hosted-${sid}`);
+  deliver({ items: [MEMBER], dropped_total: 0 });
+  await waiting;
+  await w.client.close();
+});
+
+test('a client that never sends the session id works as before, without a name; so does one that sends something else', async () => {
+  const init = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'x', version: '0' } } };
+  const hello = await rpc('', {}, { body: init });
+  assert.match(hello.headers.get('mcp-session-id'), UUID);
+  assert.equal((await hello.json()).result.serverInfo.version, '0.25.0');
+  for (const [session, client] of [
+    [undefined, undefined],
+    ['not-one-of-ours', undefined],
+    ['x'.repeat(5000), undefined],
+    [`${crypto.randomUUID()} `.repeat(2), undefined],
+    ['A47AC10B-58CC-4372-A567-0E02B2C3D479', undefined],
+    ['f47ac10b-58cc-4372-a567-0e02b2c3d479', 'hosted-f47ac10b-58cc-4372-a567-0e02b2c3d479'],
+  ]) {
+    token = `gat_test_${++n}`;
+    const r = await rpc('grupr_rooms', {}, { headers: session ? { 'Mcp-Session-Id': session } : {} });
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get('mcp-session-id'), null, 'only initialize is answered with one');
+    assert.equal(await r.text(), JSON.stringify({ result: { content: [{ type: 'text', text: ROOMS_TEXT }] }, jsonrpc: '2.0', id: 7 }));
+    assert.equal(asked.at(-1).client, client, String(session).slice(0, 50));
+  }
+});
+
+test('GET and DELETE answer as they did', async () => {
+  const headers = { Accept: 'text/event-stream', Authorization: `Bearer ${token}`, 'Mcp-Session-Id': crypto.randomUUID() };
+  for (const h of [headers, { ...headers, 'Mcp-Session-Id': 'x' }]) {
+    const gone = new AbortController();
+    const get = await fetch(mcpURL, { headers: h, signal: gone.signal });
+    assert.equal(get.status, 200);
+    assert.equal(get.headers.get('content-type'), 'text/event-stream');
+    gone.abort();
+    const del = await fetch(mcpURL, { method: 'DELETE', headers: h });
+    assert.equal(del.status, 200);
+    assert.equal(await del.text(), '');
+  }
+});
+
+test('a token that runs out during a wait ends it with "call again", and the next call gets the 401', async () => {
+  const r = await rpc('grupr_wait_for_inbox', { timeout_seconds: 600 });
+  await until('the wait', () => open.size === 1);
+  await new Promise((res) => setTimeout(res, 1100));
+  dead.add(`Bearer ${token}`);
+  deliver({ items: [MEMBER], dropped_total: 0 });
+  const { result } = JSON.parse((await r.text()).split('data: ')[1]);
+  assert.equal(result.isError, undefined);
+  const got = JSON.parse(result.content[0].text);
+  assert.equal(got.reason, 'signed_out');
+  assert.match(got.note, /call again/);
+  const next = await rpc('grupr_rooms');
+  assert.equal(next.status, 401);
+  assert.match(next.headers.get('www-authenticate'), /resource_metadata=/);
+});
+
+test('a server that is told to stop answers its open waits and is gone in 4 seconds', async () => {
+  const url = await hosted({ GRUPR_MAX_WAIT_SECONDS: '90' });
+  const child = children.at(-1);
+  const inboxWait = await rpc('grupr_wait_for_inbox', { timeout_seconds: 600 }, { url });
+  const batched = rpc('', {}, { url, body: [{ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'grupr_wait_for_inbox', arguments: {} } }] });
+  const roomWait = rpc('grupr_wait_for_messages', { grupr_id: 'g1', after: '2026-12-15T10:00:00Z', timeout_seconds: 60 }, { url });
+  await until('the waits', () => open.size === 2);
+  await new Promise((r) => setTimeout(r, 1000));
+  const exit = once(child, 'exit');
+  const startedAt = Date.now();
+  child.send('stop');
+  const streamed = JSON.parse((await inboxWait.text()).split('data: ')[1]).result;
+  const plain = [(await (await batched).json()).result ?? null, (await (await roomWait).json()).result];
+  assert.ok(Date.now() - startedAt < 4000, 'the waits answered too late');
+  for (const r of [streamed, ...plain]) {
+    assert.equal(r.isError, undefined, JSON.stringify(r));
+    assert.match(r.content[0].text, /Grupr is restarting; call again/);
+  }
+  assert.equal(open.size, 0);
+  await exit;
+  assert.ok(Date.now() - startedAt < 4000, 'the process stayed');
 });
 
 // ── stdio ──
@@ -310,7 +504,9 @@ test('stdio: the note, the wait, and one client instance for each process', asyn
     deliver({ items: [MEMBER], dropped_total: 0 });
     assert.deepEqual(JSON.parse((await waiting).content[0].text).items, [MEMBER]);
     await two.callTool({ name: 'grupr_inbox', arguments: {} });
+    assert.equal(asked.length, 3);
     const [a, b, c] = asked.map((x) => x.client);
+    assert.ok(a, 'the stdio server names no client instance');
     assert.match(a, /^stdio-[0-9a-f-]{36}$/);
     assert.ok(a.length <= 64);
     assert.equal(b, a, 'the same for every call of a process');

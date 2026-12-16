@@ -68,6 +68,8 @@ export interface WaitResult {
 export interface WaitOptions {
   /** Burst window (tests shorten it). */
   burstMs?: number;
+  /** Ends the listening early (this server is stopping); the closing poll still decides what is returned. */
+  stopping?: AbortSignal;
   /** The clock, for the place a call with no `after` waits from. */
   now?: () => Date;
 }
@@ -142,11 +144,13 @@ export function reconcile(pushed: Message[], polled: Message[], since: string): 
  * message not seen before (plus the burst window), or until ms have passed.
  * Everything that arrives goes into seen. Returns whether anything new did.
  */
-async function listen(client: WaitClient, gruprId: string, since: string, ms: number, burstMs: number, seen: Map<string, Message>): Promise<boolean> {
+async function listen(client: WaitClient, gruprId: string, since: string, ms: number, burstMs: number, seen: Map<string, Message>, stopping?: AbortSignal): Promise<boolean> {
   const controller = new AbortController();
   let burstTimer: ReturnType<typeof setTimeout> | null = null;
   let arrived = false;
-  const deadline = setTimeout(() => controller.abort(), ms);
+  const stop = () => controller.abort();
+  const deadline = setTimeout(stop, ms);
+  stopping?.addEventListener('abort', stop, { once: true });
   try {
     for await (const msg of client.streamEvents(gruprId, { since, signal: controller.signal })) {
       if (!seen.has(msg.message_id)) {
@@ -162,6 +166,7 @@ async function listen(client: WaitClient, gruprId: string, since: string, ms: nu
     if (!controller.signal.aborted) throw err;
   } finally {
     clearTimeout(deadline);
+    stopping?.removeEventListener('abort', stop);
     if (burstTimer !== null) clearTimeout(burstTimer);
   }
   return arrived;
@@ -186,8 +191,8 @@ export async function waitForMessages(
   const pushed = new Map<string, Message>();
 
   for (;;) {
-    const remaining = deadlineAt - Date.now();
-    const arrived = remaining > 0 ? await listen(client, gruprId, since, remaining, burstMs, pushed) : false;
+    const remaining = opts.stopping?.aborted ? 0 : deadlineAt - Date.now();
+    const arrived = remaining > 0 ? await listen(client, gruprId, since, remaining, burstMs, pushed, opts.stopping) : false;
 
     // The closing poll. If it fails, nothing the socket brought is returned:
     // the next call's drain reads it from the caller's place, and the place
