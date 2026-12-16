@@ -94,6 +94,6 @@ test('a refusal says what to do next', () => {
   assert.match(askHint(403, 'ask_not_allowed', 'Ann is not taking questions'), /another way/);
   assert.match(askHint(429, 'ask_limit', 'One question at a time'), /do not retry/);
   // The api's answer for a route it does not have: AGENT_ASKS_ENABLED off, or an older one.
-  assert.match(askHint(404, 'not_found', 'Not found'), /does not take questions/);
+  assert.match(askHint(404, 'not_found', 'This Grupr server has no such agent-hub address. The feature may be switched off here, or newer than this server.'), /does not take questions/);
   assert.equal(askHint(404, 'not_found', 'Ask not found.'), '');
 });

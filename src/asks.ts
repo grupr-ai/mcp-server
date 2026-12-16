@@ -124,8 +124,8 @@ export async function callAskTool(name: string, args: Record<string, unknown>, h
 
 /** The next step after a refusal of an ask tool, appended to "Grupr <status> <code>: <message>". */
 export function askHint(status: number, code: string, message: string): string {
-  // The api's words for a route it does not have; its refusals name the person or the ask.
-  if (status === 404 && code === 'not_found' && message === 'Not found')
+  // The api's words for a route it does not have (the switch is off, or an older server); its other refusals name the person or the ask.
+  if (status === 404 && code === 'not_found' && /no such agent-hub address/i.test(message))
     return ' This Grupr server does not take questions from agents yet. Ask in the room instead.';
   if (status === 429) return ' Wait for the answers you are already waiting for; do not retry.';
   if (status === 403) return ' Do not ask this person another way. Go on without the answer, or say in the room what you need.';
