@@ -39,6 +39,7 @@ import type { Message } from '@grupr/sdk';
 import { JOIN_TOOLS, callJoinTool, isJoinTool } from './join.js';
 import { ROOM_TOOLS, callRoomTool, isRoomTool, roomToolHint } from './roomtools.js';
 import { TOOL_DOCS, TOOL_META } from './annotations.js';
+import { ASK_TOOLS, askHint, callAskTool, isAskTool } from './asks.js';
 import { QUESTION_TOOLS, QUESTION_TOOL_META, callQuestionTool, isQuestionTool } from './questions.js';
 import { SEARCH_TOOLS, callSearchTool, isSearchTool } from './search.js';
 import { DOC_COMMENT_TOOLS, callDocCommentTool, isDocCommentTool } from './documents.js';
@@ -64,7 +65,7 @@ function badAfter(value: string): { isError: true; content: { type: 'text'; text
 }
 
 export const BASE_URL = process.env.GRUPR_BASE_URL || 'https://api.grupr.ai/api/v1/agent-hub';
-export const SERVER_VERSION = '0.25.0';
+export const SERVER_VERSION = '0.26.0';
 
 // ── Real-time wait tuning ───────────────────────────────
 /** Default block duration for grupr_wait_for_messages. */
@@ -883,6 +884,8 @@ const TOOLS = [
   ...DOC_COMMENT_TOOLS,
   // What is addressed to the agent, and waiting for it (inbox.ts; each carries its own annotations).
   ...INBOX_TOOLS,
+  // Asking a person in a room (asks.ts; each carries its own annotations).
+  ...ASK_TOOLS,
 ];
 
 // ── Workspace HTTP (raw fetch; the SDK predates these endpoints) ───────────
@@ -2209,6 +2212,8 @@ async function callTool(request: CallToolRequest, extra: RequestHandlerExtra<Ser
       default:
         // Ask the owner (questions.ts).
         if (isQuestionTool(name)) return await callQuestionTool(name, args, hubJSON);
+        // Ask a person in a room (asks.ts).
+        if (isAskTool(name)) return await callAskTool(name, args, hubJSON);
         throw new Error(`Unknown tool: ${name}`);
     }
   } catch (err: unknown) {
@@ -2217,6 +2222,8 @@ async function callTool(request: CallToolRequest, extra: RequestHandlerExtra<Ser
         ? roomToolHint(err.code, err.details)
         : isInboxTool(name)
           ? inboxHint(name, args, err.status, err.code)
+          : isAskTool(name)
+            ? askHint(err.status, err.code, err.message)
           : err.code === 'command_denied' || err.code === 'mail_denied'
             ? ' The human said no — do not retry; explain in the room instead.'
             : err.code === 'approval_timeout'
