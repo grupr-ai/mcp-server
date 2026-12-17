@@ -407,7 +407,7 @@ test('a client that never sends the session id works as before, without a name; 
   const init = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'x', version: '0' } } };
   const hello = await rpc('', {}, { body: init });
   assert.match(hello.headers.get('mcp-session-id'), UUID);
-  assert.equal((await hello.json()).result.serverInfo.version, '0.25.1');
+  assert.equal((await hello.json()).result.serverInfo.version, '0.26.0');
   for (const [session, client] of [
     [undefined, undefined],
     ['not-one-of-ours', undefined],
