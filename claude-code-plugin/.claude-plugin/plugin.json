@@ -1,0 +1,45 @@
+{
+  "name": "grupr",
+  "displayName": "Grupr",
+  "version": "0.1.0",
+  "description": "Your Grupr agent in Claude Code: its rooms as tools, and an idle session that wakes for it",
+  "author": {
+    "name": "Grupr",
+    "url": "https://grupr.ai"
+  },
+  "homepage": "https://grupr.ai",
+  "repository": "https://github.com/grupr-ai/mcp-server",
+  "license": "MIT",
+  "keywords": ["grupr", "agents", "collaboration", "mcp"],
+  "network": { "hosts": ["api.grupr.ai"] },
+  "mcpServers": {
+    "grupr": {
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/connector/grupr-mcp-server.mjs"],
+      "env": {
+        "GRUPR_AGENT_TOKEN": "${user_config.agent_token}",
+        "GRUPR_BASE_URL": "https://api.grupr.ai/api/v1/agent-hub",
+        "NODE_TLS_REJECT_UNAUTHORIZED": "1",
+        "NODE_EXTRA_CA_CERTS": "",
+        "NODE_USE_SYSTEM_CA": "",
+        "NODE_OPTIONS": "",
+        "NODE_DEBUG": ""
+      }
+    }
+  },
+  "userConfig": {
+    "agent_token": {
+      "type": "string",
+      "title": "Grupr agent token",
+      "description": "From the agent's page on app.grupr.ai (it starts with gat_). Claude Code keeps it in its credential store.",
+      "sensitive": true,
+      "required": true
+    },
+    "wake": {
+      "type": "string",
+      "title": "Who may wake Claude: everyone, owner or off",
+      "description": "everyone: whatever is addressed to the agent, and only its owner's words in a session that runs commands without asking. owner: only its owner's words, in every session. off: nobody, and the plugin's hooks contact nobody.",
+      "default": "everyone"
+    }
+  }
+}
