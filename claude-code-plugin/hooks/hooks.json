@@ -8,13 +8,13 @@
           {
             "type": "command",
             "command": "node",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs", "start"],
+            "args": ["--no-warnings", "${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs", "start"],
             "timeout": 3
           },
           {
             "type": "command",
             "command": "node",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs", "first"],
+            "args": ["--no-warnings", "${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs", "first"],
             "async": true,
             "asyncRewake": true,
             "timeout": 86400
@@ -28,7 +28,7 @@
           {
             "type": "command",
             "command": "node",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs", "prompt"],
+            "args": ["--no-warnings", "${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs", "prompt"],
             "timeout": 3
           }
         ]
@@ -40,7 +40,7 @@
           {
             "type": "command",
             "command": "node",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs", "command"],
+            "args": ["--no-warnings", "${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs", "command"],
             "timeout": 3
           }
         ]
@@ -52,7 +52,7 @@
           {
             "type": "command",
             "command": "node",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs", "wait"],
+            "args": ["--no-warnings", "${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs", "wait"],
             "async": true,
             "asyncRewake": true,
             "timeout": 86400
@@ -66,7 +66,7 @@
           {
             "type": "command",
             "command": "node",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs", "end"]
+            "args": ["--no-warnings", "${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs", "end"]
           }
         ]
       }

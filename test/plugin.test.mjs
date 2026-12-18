@@ -180,7 +180,8 @@ const QUICK = { gaps: [0], pause: 50, after: 0 };
 /** One hook: main(mode), as hook.mjs calls it, with the hub's address and quicker times. */
 function run(mode, { input = {}, env = {}, options = {} } = {}) {
   const code = `import { main } from ${JSON.stringify(pathToFileURL(join(root, 'scripts', 'inbox.mjs')).href)}; await main(${JSON.stringify(mode)}, ${JSON.stringify({ api: base, ...QUICK, ...options })});`;
-  return launch(process.execPath, ['--input-type=module', '-e', code], { input, env });
+  // --no-warnings as hooks.json starts it: Node's own warnings would reach the model.
+  return launch(process.execPath, ['--no-warnings', '--input-type=module', '-e', code], { input, env });
 }
 
 function launch(cmd, args, { input = {}, env = {}, cwd } = {}) {
@@ -1162,8 +1163,8 @@ test('the manifest, the hooks and the marketplace agree with the code', () => {
   const modes = {};
   for (const [event, groups] of Object.entries(hooks)) {
     for (const h of groups.flatMap((g) => g.hooks)) {
-      const [script, mode, ...more] = h.args; // args: exec form, no shell.
-      assert.deepEqual([h.type, h.command, script, more.length], ['command', 'node', '${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs', 0]);
+      const [flag, script, mode, ...more] = h.args; // args: exec form, no shell.
+      assert.deepEqual([h.type, h.command, flag, script, more.length], ['command', 'node', '--no-warnings', '${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs', 0]);
       (modes[event] ??= []).push(mode);
       if (mode === 'wait' || mode === 'first') {
         assert.equal(h.asyncRewake, true);
