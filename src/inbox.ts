@@ -95,18 +95,18 @@ const str = (v: unknown): v is string => typeof v === 'string' && v !== '';
  */
 export type ReleasedRead = { tool: 'grupr_poll_messages'; arguments: { grupr_id: string; after: string } };
 
-const count = (v: unknown): number | null => (typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : null);
+const wholeNumber = (v: unknown): number | null => (typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : null);
 
 /** A released item's numbers and the call that reads its posts; null for any other item, or one missing what the call needs. */
 export function releasedOf(item: InboxItem): { count: number; mentions: number; read: ReleasedRead } | null {
   if (item.kind !== 'released') return null;
   const r = (item.released ?? {}) as { count?: unknown; mentions?: unknown; after?: unknown };
   const room = (item.room ?? {}) as { id?: unknown };
-  const n = count(r.count);
+  const n = wholeNumber(r.count);
   if (n === null || n === 0 || !str(room.id) || !str(r.after) || !isRFC3339(r.after)) return null;
   return {
     count: n,
-    mentions: count(r.mentions) ?? 0,
+    mentions: wholeNumber(r.mentions) ?? 0,
     read: { tool: 'grupr_poll_messages', arguments: { grupr_id: room.id, after: r.after.trim() } },
   };
 }
