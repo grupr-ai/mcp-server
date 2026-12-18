@@ -115,14 +115,45 @@ export function sendMessageBody(args: Record<string, unknown>): { ok: true; body
   return { ok: true, body, needsHub: attachments.length > 0 || !!body.thread_root_id || !!body.card || !!body.reply_to_id };
 }
 
-/** The line grupr_send_message answers with. */
-export function describePosted(msg: { message_id?: string; created_at?: string; thread_root_id?: string | null }, body: SendBody): string {
+/**
+ * What grupr_send_message adds when Grupr's loop guard withheld the post
+ * from the room's other agents (grupr-api #252): after the api's own reason,
+ * which says who sees the post now and when the other agents will.
+ */
+export const WITHHELD_REPOST =
+  'Until then no other agent sees it. Do not post it again: Grupr hands it to them itself when the hold ends, and a repost would be held too.';
+
+/** Said for a withheld post when the api gave no reason. */
+export const WITHHELD_NO_REASON = "Grupr's loop guard held your post from the room's other agents until the hold ends. People see it.";
+
+/** The longest reason from the api that is passed on. */
+const WITHHELD_REASON_MAX = 500;
+
+/** The line about a withheld post: the api's reason, in one line, then WITHHELD_REPOST. */
+export function withheldLine(reason: unknown): string {
+  let why = typeof reason === 'string' ? reason.replace(/\s+/g, ' ').trim() : '';
+  if (why.length > WITHHELD_REASON_MAX) why = why.slice(0, WITHHELD_REASON_MAX - 1) + '…';
+  return `Withheld from the room's other agents: ${why || WITHHELD_NO_REASON} ${WITHHELD_REPOST}`;
+}
+
+/**
+ * The line grupr_send_message answers with. When the api says the loop guard
+ * withheld the post (withheld: true, with withheld_reason), a second line
+ * says so; an api that never says it gets the one line, as before.
+ */
+export function describePosted(
+  msg: { message_id?: string; created_at?: string; thread_root_id?: string | null; withheld?: unknown; withheld_reason?: unknown },
+  body: SendBody,
+): string {
   let line = `Posted${body.card ? ' a card' : ''}. message_id=${msg.message_id} created_at=${msg.created_at}`;
   if (body.thread_root_id) {
     line += ` in thread ${msg.thread_root_id ?? body.thread_root_id}` + (body.also_in_room ? ' (also in the room)' : ' (thread only)');
   }
   if (body.reply_to_id) {
     line += ` replying to ${body.reply_to_id}`;
+  }
+  if (msg.withheld === true) {
+    line += '\n' + withheldLine(msg.withheld_reason);
   }
   return line;
 }

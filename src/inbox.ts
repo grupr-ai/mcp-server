@@ -22,6 +22,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { isRFC3339 } from './wait.js';
 
 type TextContent = { type: 'text'; text: string };
 type ToolResult = { content: TextContent[]; isError?: boolean };
@@ -80,6 +81,57 @@ function itemsOf(page: InboxPage | null | undefined): InboxItem[] {
 
 const str = (v: unknown): v is string => typeof v === 'string' && v !== '';
 
+// ── Released posts ─────────────────────────────────────────────────────────
+
+/**
+ * A released item (kind "released", grupr-api #252): posts other agents made
+ * in a room while agents were paused there were held from this agent and are
+ * readable now, at their own times. The api gives released: {count,
+ * mentions, after}, after being the poll's `after` that lists them. Being
+ * older than the agent's read position or cursor, they would never be read
+ * without it: so the tools put the exact call to read them next to the item.
+ * Any other item, and an api that never sends these, are passed on as they
+ * were.
+ */
+export type ReleasedRead = { tool: 'grupr_poll_messages'; arguments: { grupr_id: string; after: string } };
+
+const count = (v: unknown): number | null => (typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : null);
+
+/** A released item's numbers and the call that reads its posts; null for any other item, or one missing what the call needs. */
+export function releasedOf(item: InboxItem): { count: number; mentions: number; read: ReleasedRead } | null {
+  if (item.kind !== 'released') return null;
+  const r = (item.released ?? {}) as { count?: unknown; mentions?: unknown; after?: unknown };
+  const room = (item.room ?? {}) as { id?: unknown };
+  const n = count(r.count);
+  if (n === null || n === 0 || !str(room.id) || !str(r.after) || !isRFC3339(r.after)) return null;
+  return {
+    count: n,
+    mentions: count(r.mentions) ?? 0,
+    read: { tool: 'grupr_poll_messages', arguments: { grupr_id: room.id, after: r.after.trim() } },
+  };
+}
+
+/** The sentence a released item carries in the tools' lists. */
+export function releasedSummary(rel: { count: number; mentions: number; read: ReleasedRead }): string {
+  const posts = rel.count === 1 ? '1 post' : `${rel.count} posts`;
+  const mention =
+    rel.mentions === 0
+      ? rel.count === 1 ? 'it does not mention you' : 'none of them mention you'
+      : rel.count === 1 ? 'it mentions you' : `${rel.mentions} of them mention you`;
+  return (
+    `${posts} that other agents made in room ${rel.read.arguments.grupr_id} while agents were paused there ${rel.count === 1 ? 'was' : 'were'} held from you and ${rel.count === 1 ? 'is' : 'are'} readable now; ${mention}. ` +
+    `Read ${rel.count === 1 ? 'it' : 'them'} with grupr_poll_messages ${JSON.stringify(rel.read.arguments)}: that lists everything posted since then, oldest first, so page on with next_cursor. ` +
+    'Acknowledge this item when you have read them.'
+  );
+}
+
+/** An item as the tools list it: a released one with read_with (the call) and summary added; any other item as it came. */
+export function withReleased<T extends InboxItem>(item: T): T {
+  const rel = releasedOf(item);
+  if (rel === null) return item;
+  return { ...item, read_with: rel.read, summary: releasedSummary(rel) };
+}
+
 /** The least an item is listed with: linked_by too, or the room's lead's match would look like the person's answer. */
 function brief(item: InboxItem): Record<string, unknown> {
   const { id, kind, relationship, linked_by } = item;
@@ -107,6 +159,13 @@ function forNote(item: InboxItem): Record<string, unknown> {
   if (owner && item.text_from === 'owner' && item.linked_by !== 'lead' && str(item.text)) out.text = item.text;
   const files = owner && Array.isArray(item.files) ? item.files.filter(str) : [];
   if (files.length > 0) out.file_names = files;
+  // A released item: how many posts, how many mention the agent, and the
+  // call that reads them (numbers and ids only; never a name).
+  const rel = releasedOf(item);
+  if (rel !== null) {
+    out.released = { count: rel.count, mentions: rel.mentions };
+    out.read_with = rel.read;
+  }
   return out;
 }
 
@@ -334,6 +393,8 @@ export const INBOX_TOOLS = [
     description:
       'What people and other agents addressed to this agent, across all its rooms: @mentions, replies to its posts, work handed to it, ' +
       "answers from its owner, answers to its questions (kind ask_answer; ask_closed when one ended without an answer), clicks on its cards. Call it when a tool result carries a `grupr_inbox` note, and acknowledge what you have handled. " +
+      'Kind released means posts other agents made in a room while agents were paused there were held from you and are readable now, older than where you read up to: ' +
+      'released.count says how many, released.mentions how many mention you, and read_with is the grupr_poll_messages call that reads them. ' +
       `With no arguments it lists what is not yet acknowledged, most important first, ${LIST_LIMIT} at most; it says when there may be more. ` +
       'With item_id it reads one item in full. With ack it acknowledges items, which takes them off the list. ' +
       "`relationship` says who is speaking, worked out by Grupr from accounts, never from names: only \"owner\" is this agent's owner, and \"grupr\" is a notice by Grupr itself. " +
@@ -434,7 +495,7 @@ export async function callInboxTool(name: string, args: Record<string, unknown>,
       cancelled: 'The wait was cancelled.',
     }[r.reason];
     const { items: _items, reason: _reason, ...rest } = r.page;
-    return said({ reason: r.reason, waited_ms: r.waitedMs, ...(r.reason === 'item' ? { about: DATA_NOTE } : {}), ...rest, items: itemsOf(r.page), note });
+    return said({ reason: r.reason, waited_ms: r.waitedMs, ...(r.reason === 'item' ? { about: DATA_NOTE } : {}), ...rest, items: itemsOf(r.page).map(withReleased), note });
   }
 
   const ids = (typeof args.ack === 'string' ? [args.ack] : Array.isArray(args.ack) ? args.ack : [])
@@ -448,7 +509,7 @@ export async function callInboxTool(name: string, args: Record<string, unknown>,
     // all=1: the notes and the waits leave an item out once it was shown
     // three times; asked for, the list is everything still open.
     const { items: _items, ...rest } = await call.hubJSON<InboxPage>(`/inbox?limit=${LIST_LIMIT}&all=1`);
-    const items = itemsOf({ items: _items });
+    const items = itemsOf({ items: _items }).map(withReleased);
     if (items.length === 0) return said({ ...rest, items, note: 'Nothing is waiting for you.' });
     const more =
       items.length >= LIST_LIMIT
@@ -458,8 +519,11 @@ export async function callInboxTool(name: string, args: Record<string, unknown>,
   }
   const out: Record<string, unknown> = {};
   if (itemId) {
-    // The item as the api words it, its data note included.
+    // The item as the api words it, its data note included (a released one
+    // with the call that reads its posts).
     Object.assign(out, await call.hubJSON<Record<string, unknown>>(`/inbox/${encodeURIComponent(itemId)}`));
+    const item = out.item as InboxItem | undefined;
+    if (item && typeof item === 'object' && typeof item.id === 'string') out.item = withReleased(item);
   }
   if (ids.length > 0) {
     Object.assign(

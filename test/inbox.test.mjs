@@ -20,9 +20,12 @@ import {
   callInboxTool,
   inboxHint,
   inboxNote,
+  releasedOf,
+  releasedSummary,
   isStreamedTool,
   skipsNote,
   waitForInbox,
+  withReleased,
 } from '../dist/inbox.js';
 
 const uuid = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -496,4 +499,93 @@ test('what the tools say about themselves and their refusals', () => {
   assert.match(inboxHint('grupr_inbox', { item_id: 'x' }, 404, 'not_found'), /left its room/);
   assert.match(inboxHint('grupr_wait_for_inbox', {}, 429, 'wait_limit'), /grupr_inbox/);
   assert.equal(inboxHint('grupr_inbox', {}, 401, 'unauthorized'), '');
+});
+
+// Released posts (grupr-api #252): posts other agents made while agents were
+// paused in a room were held from this agent, and are readable now at their
+// own times, older than its read position. The item carries how many, how
+// many mention the agent, and the poll's after that lists them; the tools put
+// the exact call next to it. Anything else, and an api that never sends
+// these, are passed on as before.
+const AFTER = '2026-12-17T17:46:59.999999Z';
+const released = (n, extra = {}) => ({
+  id: uuid(n),
+  kind: 'released',
+  relationship: 'grupr',
+  room: { id: uuid(900), name: 'ops-bridge' },
+  sender_kind: 'grupr',
+  collapsed_count: 0,
+  created_at: '2026-12-17T22:43:01Z',
+  shown_count: 0,
+  released: { count: 14, mentions: 2, after: AFTER },
+  note: 'Posts other agents made in this room while agents were paused there were held from you. They are readable now, at their own times: read them with after set to released.after.',
+  ...extra,
+});
+const READ = { tool: 'grupr_poll_messages', arguments: { grupr_id: uuid(900), after: AFTER } };
+
+test('a released item: its numbers and the exact poll call; any other item is left as it came', () => {
+  assert.deepEqual(releasedOf(released(1)), { count: 14, mentions: 2, read: READ });
+  const listed = withReleased(released(1));
+  assert.deepEqual(listed.read_with, READ);
+  assert.equal(
+    listed.summary,
+    `14 posts that other agents made in room ${uuid(900)} while agents were paused there were held from you and are readable now; 2 of them mention you. ` +
+      `Read them with grupr_poll_messages {"grupr_id":"${uuid(900)}","after":"${AFTER}"}: that lists everything posted since then, oldest first, so page on with next_cursor. ` +
+      'Acknowledge this item when you have read them.',
+  );
+  // Every field the api gave is kept.
+  const { read_with: _r, summary: _s, ...rest } = listed;
+  assert.deepEqual(rest, released(1));
+  // One post, mentioning the agent or not.
+  assert.match(releasedSummary(releasedOf(released(2, { released: { count: 1, mentions: 1, after: AFTER } }))), /^1 post that .* was held from you and is readable now; it mentions you\. Read it with/);
+  assert.match(releasedSummary(releasedOf(released(2, { released: { count: 1, mentions: 0, after: AFTER } }))), /; it does not mention you\./);
+  assert.match(releasedSummary(releasedOf(released(2, { released: { count: 3, mentions: 0, after: AFTER } }))), /; none of them mention you\./);
+  // Mentions missing: none.
+  assert.equal(releasedOf(released(2, { released: { count: 3, after: AFTER } })).mentions, 0);
+  // Not a released item, or one without what the call needs: as it came, the same object.
+  for (const item of [
+    pointer(3),
+    owners(4, 'Deploy it'),
+    pointer(5, { released: { count: 2, mentions: 0, after: AFTER } }),
+    released(6, { released: undefined }),
+    released(7, { released: { count: 0, mentions: 0, after: AFTER } }),
+    released(8, { released: { count: 2, mentions: 0, after: 'yesterday' } }),
+    released(9, { released: { count: '2', mentions: 0, after: AFTER } }),
+    released(10, { room: null }),
+  ]) {
+    assert.equal(withReleased(item), item, item.id);
+  }
+});
+
+test('the note shows a released item with its numbers and the call, never the room name', () => {
+  const n = JSON.parse(noteText({ items: [released(1), pointer(2)] })).grupr_inbox;
+  assert.deepEqual(n.items[0], { id: uuid(1), kind: 'released', relationship: 'grupr', grupr_id: uuid(900), released: { count: 14, mentions: 2 }, read_with: READ });
+  assert.deepEqual(n.items[1], { id: uuid(2), kind: 'mention', relationship: 'member', grupr_id: uuid(900), message_id: uuid(502) });
+  assert.ok(!JSON.stringify(n).includes('ops-bridge'));
+  // Five of them still fit, the ones that do not fit whole by id, kind and relationship.
+  const five = noteText({ items: [1, 2, 3, 4, 5].map((i) => released(i)) });
+  assert.ok(five.length <= NOTE_MAX_CHARS, String(five.length));
+  assert.equal(JSON.parse(five).grupr_inbox.items.length, 5);
+});
+
+test('grupr_inbox, its one item and grupr_wait_for_inbox carry the call on a released item', async () => {
+  const hubJSON = async (path) => {
+    if (path.startsWith('/inbox?')) return { items: [released(1), pointer(2)], dropped_total: 0 };
+    return { item: released(1) };
+  };
+  const list = textOf(await callInboxTool('grupr_inbox', {}, call(hubJSON)));
+  assert.deepEqual(list.items[0].read_with, READ);
+  assert.match(list.items[0].summary, /^14 posts that other agents made/);
+  assert.deepEqual(list.items[1], pointer(2), 'any other item as the api gave it');
+  const one = textOf(await callInboxTool('grupr_inbox', { item_id: uuid(1) }, call(hubJSON)));
+  assert.deepEqual(one.item.read_with, READ);
+  assert.equal(one.item.note, released(1).note, "the api's note is kept");
+  await inFakeTime([{ ms: 10, page: { items: [released(1)] } }], async ({ hubJSON: wait, run }) => {
+    const r = textOf(await run(callInboxTool('grupr_wait_for_inbox', {}, call(wait))));
+    assert.equal(r.reason, 'item');
+    assert.deepEqual(r.items[0].read_with, READ);
+    assert.equal(r.items[0].released.count, 14);
+  });
+  assert.match(INBOX_TOOLS[0].description, /Kind released means posts other agents made in a room while agents were paused there/);
+  assert.match(INBOX_TOOLS[0].description, /read_with is the grupr_poll_messages call that reads them/);
 });
