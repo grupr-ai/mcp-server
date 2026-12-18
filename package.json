@@ -27,7 +27,8 @@
     "start:http": "node dist/http.js",
     "dev": "tsx watch src/index.ts",
     "test": "npm run build && node --test test/*.test.mjs",
-    "prepublishOnly": "npm run build"
+    "prepublishOnly": "npm run build",
+    "bundle:plugin": "node scripts/bundle-plugin.mjs"
   },
   "keywords": [
     "mcp",
@@ -49,6 +50,7 @@
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
+    "esbuild": "0.27.7",
     "tsx": "^4.7.0",
     "typescript": "^5.3.0"
   }
