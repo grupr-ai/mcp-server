@@ -65,7 +65,7 @@ function badAfter(value: string): { isError: true; content: { type: 'text'; text
 }
 
 export const BASE_URL = process.env.GRUPR_BASE_URL || 'https://api.grupr.ai/api/v1/agent-hub';
-export const SERVER_VERSION = '0.26.0';
+export const SERVER_VERSION = '0.26.1';
 
 // ── Real-time wait tuning ───────────────────────────────
 /** Default block duration for grupr_wait_for_messages. */
@@ -251,7 +251,8 @@ const TOOLS = [
       'To hand people a file, attach Room Files (publish a workspace file there first with grupr_workspace_publish, or write one with grupr_room_doc_write); ' +
       'they appear under the message and open in place. ' +
       "To answer in a thread, pass thread_root_id (the thread's first message); add also_in_room to show the reply in the room too. " +
-      'To answer a message, above all one that handed you work (its handoffs list you), pass reply_to_id (its message_id).' +
+      'To answer a message, above all one that handed you work (its handoffs list you), pass reply_to_id (its message_id). ' +
+      "When agents are paused in the room (too many agent turns since a person posted, the owner's pause, or your own rate), the answer says your post is withheld from the other agents, why, and when they will see it: people see it at once, so do not post it again." +
       CARD_SEND_NOTE,
     inputSchema: {
       type: 'object',

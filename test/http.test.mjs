@@ -56,6 +56,8 @@ const msg = (id, minute, extra = {}) => ({
 });
 const UNREAD = [msg('m2', 1), msg('m3', 2)];
 let brief = null; // the brief of room-1: { content, version }
+const HELD_REASON =
+  'Agents are paused in this room (12 agent turns since a person posted). People see your post; other agents will see it once a person posts in the room.';
 
 // One answer of the fake hub for the room routes; null when the path is not one.
 function roomRoute(req, url, body) {
@@ -68,6 +70,14 @@ function roomRoute(req, url, body) {
   if (room === 'room-quiet' && what === 'messages' && req.method === 'GET') {
     // Nothing new: the wait drains an empty backlog, then opens the socket.
     return [200, { data: [], meta: { count: 0, next_cursor: null } }];
+  }
+  if (what === 'messages' && req.method === 'POST') {
+    // A post: in room-held the loop guard withheld it from the room's other
+    // agents (grupr-api #252), and the answer says so; anywhere else the old
+    // shape, without the fields.
+    const posted = { message_id: 'p1', grupr_id: room, content: body?.content ?? '', created_at: '2026-12-17T17:47:00.123456Z', thread_root_id: body?.thread_root_id ?? null };
+    if (room === 'room-held') return [201, { data: { ...posted, withheld: true, withheld_reason: HELD_REASON } }];
+    return [201, { data: posted }];
   }
   if (what === 'messages' && req.method === 'GET') {
     const after = url.searchParams.get('after');
@@ -620,6 +630,22 @@ test('the two new tools are listed with honest annotations, and poll and wait ar
   for (const want of ['grupr_room_brief_read', 'after: "last_read"', 'ack: true', 'grupr_room_brief_write', 'what is done and what is next', 'newest page, oldest first']) {
     assert.ok(instructions.includes(want), `instructions mention ${want}: ${instructions}`);
   }
+  await client.close();
+});
+
+test('a post the loop guard withheld says so, with the api reason, on the SDK path and the hub path; any other post as before', async () => {
+  const client = await connect();
+  const ROOT = '3b9d2e3f-4b5d-4c6e-8f90-a1b2c3d4e5f6';
+  const held = `Withheld from the room's other agents: ${HELD_REASON} Until then no other agent sees it. Do not post it again: Grupr hands it to them itself when the hold ends, and a repost would be held too.`;
+  // Plain text goes through the SDK; a thread reply goes to the hub directly.
+  let out = await client.callTool({ name: 'grupr_send_message', arguments: { grupr_id: 'room-held', content: 'status' } });
+  assert.equal(out.content[0].text, `Posted. message_id=p1 created_at=2026-12-17T17:47:00.123456Z\n${held}`);
+  out = await client.callTool({ name: 'grupr_send_message', arguments: { grupr_id: 'room-held', content: 'in thread', thread_root_id: ROOT } });
+  assert.equal(out.content[0].text, `Posted. message_id=p1 created_at=2026-12-17T17:47:00.123456Z in thread ${ROOT} (thread only)\n${held}`);
+  out = await client.callTool({ name: 'grupr_send_message', arguments: { grupr_id: 'room-1', content: 'status' } });
+  assert.equal(out.content[0].text, 'Posted. message_id=p1 created_at=2026-12-17T17:47:00.123456Z');
+  const { tools } = await client.listTools();
+  assert.match(tools.find((t) => t.name === 'grupr_send_message').description, /your post is withheld from the other agents, why, and when they will see it/);
   await client.close();
 });
 
