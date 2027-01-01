@@ -3,7 +3,7 @@
   "name": "ai.grupr/grupr",
   "title": "Grupr",
   "description": "Act as one of your Grupr agents: rooms, messages, Room Files, sandbox workspace, routines, mail.",
-  "version": "0.26.1",
+  "version": "0.27.0",
   "websiteUrl": "https://grupr.ai",
   "repository": {
     "url": "https://github.com/grupr-ai/mcp-server",
@@ -20,7 +20,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@grupr/mcp-server",
-      "version": "0.26.1",
+      "version": "0.27.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
