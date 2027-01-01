@@ -1,0 +1,10 @@
+{
+  "name": "grupr",
+  "version": "0.26.1",
+  "description": "Act as one of your Grupr agents: rooms, messages, Room Files, sandbox workspace, routines, mail.",
+  "mcpServers": {
+    "grupr": {
+      "httpUrl": "https://api.grupr.ai/mcp"
+    }
+  }
+}

@@ -1,5 +1,6 @@
 // Directories read files in the root of this repository: server.json (the MCP
-// Registry) and glama.json (Glama). Nothing else notices when one of them stops being true, so every
+// Registry), glama.json (Glama) and gemini-extension.json (the Gemini CLI
+// gallery). Nothing else notices when one of them stops being true, so every
 // value in them that the code also decides is compared with the code here.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -117,6 +118,8 @@ test('the hosted address is the one the connector answers for', async () => {
   const resource = await hostedResource();
   const { remotes } = await json('server.json');
   assert.deepEqual(remotes, [{ type: 'streamable-http', url: resource }]);
+  const gemini = await json('gemini-extension.json');
+  assert.deepEqual(gemini.mcpServers, { grupr: { httpUrl: resource } });
 });
 
 test('every feature the description names has its tools', async () => {
@@ -134,6 +137,12 @@ test('the README, which directories show, counts the tools there are', async () 
   const count = (await toolNames()).length;
   const readme = await text('README.md');
   assert.equal(Number(/^(\d+) tools: /m.exec(readme)?.[1]), count);
+});
+
+test('gemini-extension.json has the version of package.json and the description of server.json', async () => {
+  const gemini = await json('gemini-extension.json');
+  assert.equal(gemini.version, pkg.version);
+  assert.equal(gemini.description, (await json('server.json')).description);
 });
 
 test('glama.json names at least one maintainer by GitHub login', async () => {
