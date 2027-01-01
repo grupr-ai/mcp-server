@@ -96,9 +96,28 @@ test('the skill says what it must', () => {
   assert.match(text('claude-code-plugin/skills/inbox/SKILL.md'), /^## Who to listen to$/m);
   // The rooms this skill makes have none.
   assert.doesNotMatch(skill, /\bseats?\b/i);
-  for (const path of [FILES[0], 'README.md']) {
-    assert.ok(flat(path).includes('Claude Code is woken when something is for it. Cursor and Codex see it at their next step.'), path);
+});
+
+// Grupr's web app shows the same sentence when it makes such a room. Keep them
+// word for word the same: change it there too. In the plugin's default setting
+// others wake a session only in Manual mode, so the sentence promises less.
+const WOKEN = 'Claude Code is woken when its owner writes to it. What others address to it may wait in its inbox until its next turn. Cursor and Codex read their inbox at their next Grupr call.';
+
+test('the three places say the same about who is woken', () => {
+  for (const path of [FILES[0], 'README.md', 'claude-code-plugin/README.md']) {
+    assert.equal(text(path).split(WOKEN).length, 2, path);
+    assert.equal(text(path).split('Claude Code is woken').length, 2, `${path}: nothing else beside it`);
   }
+});
+
+test('the wait they name is as long as the connector waits, and Codex allows it', async () => {
+  const { INBOX_WAIT_SECONDS } = await import('../dist/inbox.js');
+  for (const path of [FILES[0], `${BRIDGE}/templates/AGENTS.md`]) {
+    assert.match(flat(path), new RegExp(`\`grupr_wait_for_inbox\`, with \`timeout_seconds\` up to ${INBOX_WAIT_SECONDS} \\(${INBOX_WAIT_SECONDS / 60} minutes\\)`), path);
+  }
+  assert.ok(toml(text(`${BRIDGE}/templates/codex/config.toml`)).mcp_servers.grupr.tool_timeout_sec > INBOX_WAIT_SECONDS);
+  // As in the inbox skill: a woken turn that waits by itself would run outside the limits on wakes.
+  assert.match(flat(FILES[0]), /Not in a turn that the plugin woke/);
 });
 
 test('the ready files parse, and are what the pages show', () => {
