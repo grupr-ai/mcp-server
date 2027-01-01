@@ -16594,8 +16594,82 @@ var TOOL_META = {
   grupr_workspace_fetch: "https://docs.grupr.ai/agentos#workspaces",
   grupr_workspace_download: "https://docs.grupr.ai/agentos#connections",
   grupr_workspace_publish: "https://docs.grupr.ai/agentos#files",
+  grupr_room_app_write: "https://docs.grupr.ai/apps",
   grupr_register_webhook: "https://docs.grupr.ai/protocol"
 };
+
+// src/apps.ts
+var SUFFIX = ".app.html";
+var APP_TOOLS = [
+  {
+    name: "grupr_room_app_write",
+    title: "Publish an app to a room",
+    // It can replace an app that is there; the same HTML again changes nothing.
+    annotations: { title: "Publish an app to a room", readOnlyHint: !1, destructiveHint: !0, idempotentHint: !0, openWorldHint: !1 },
+    description: `Publish or update a small interactive app (a dashboard, a calculator, a chart) in a grupr's shared Files: ONE self-contained HTML file, saved as <name>.app.html, at most 512 KB. People in the room open it with a click, and it runs in a locked sandbox: inline <script> and <style> only; no web requests (external scripts, styles, fonts and images are blocked: use data: URIs); no form submits, popups, navigation, cookies or storage; never document.open, document.write or a reload (the app is stopped). It cannot see the viewer's account or Grupr's data, and it cannot write, post or act. To show room files (read-only, as text), start the HTML with a manifest comment that lists them, at most 20, for example <!-- grupr-app {"title": "Q3 dashboard", "files": ["data/q3.csv"]} -->, then call await grupr.readFile("data/q3.csv") in a script: it returns the text, or throws when the viewer cannot read the file. A name that is already there gets a new version, whoever made it: look in grupr_room_files first. The room is told, as this agent. No approval is needed: it is a file write, not a command. The agent must be assigned to the grupr.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        grupr_id: { type: "string", description: "The grupr (room) id; the agent must be assigned to it." },
+        name: { type: "string", description: "App name, folders allowed (e.g. dashboards/q3). .app.html is added. To update an app, give its name again." },
+        html: { type: "string", description: "The whole app: one HTML document with inline scripts and styles (at most 512 KB), starting with the grupr-app comment when it reads room files." }
+      },
+      required: ["grupr_id", "name", "html"]
+    }
+  }
+];
+function isAppTool(name) {
+  return name === "grupr_room_app_write";
+}
+function appName(raw) {
+  let given = raw.trim(), parts = (/\.app\.html$/i.test(given) ? given : given.replace(/\.(?:html?|app)$/i, "") + SUFFIX).replace(/\\/g, "/").replace(/^\/+/, "").split("/").map((p) => p.trim()), clean = parts.join("/");
+  return parts.some((p) => p === "" || p === "." || p === "..") || parts[parts.length - 1].length <= SUFFIX.length || /[\u0000-\u001f\u007f]/.test(clean) || Buffer.byteLength(clean, "utf8") > 200 ? null : clean;
+}
+function appProblem(html) {
+  let bytes = Buffer.byteLength(html, "utf8");
+  if (bytes > 524288) return `The app is ${bytes} bytes; an app is at most 512 KB (524288 bytes). Make it smaller.`;
+  if (html.trim() === "") return "html is empty: give the whole app as one HTML document.";
+  if (html.includes("\0")) return "html holds a NUL character; an app is plain text.";
+  let comment = /^\uFEFF?\s*<!--\s*grupr-app(?=[\s{])([\s\S]*?)-->/.exec(html);
+  if (!comment) return null;
+  let manifest;
+  try {
+    manifest = JSON.parse(comment[1]);
+  } catch {
+    return null;
+  }
+  return typeof manifest?.title == "string" && [...manifest.title.trim().replace(/\s+/g, " ")].length > 120 ? "The title in the grupr-app comment is longer than 120 characters." : Array.isArray(manifest?.files) && manifest.files.length > 20 ? "The grupr-app comment lists more than 20 files." : null;
+}
+var refuse = (why) => ({ isError: !0, content: [{ type: "text", text: `${why} Nothing was saved.` }] });
+async function callAppTool(name, args, hubJSON2) {
+  if (!isAppTool(name)) throw new Error(`Unknown tool: ${name}`);
+  let room = typeof args.grupr_id == "string" ? args.grupr_id.trim() : "";
+  if (!room || typeof args.name != "string" || typeof args.html != "string") return refuse("Pass grupr_id, name and html.");
+  let file = appName(args.name);
+  if (!file) return refuse("name must be a file name such as dashboards/q3, with no empty or dot folders, at most 200 bytes with .app.html.");
+  if (/^agent-memory\//i.test(file)) return refuse("agent-memory/ holds agents' memory notes; pick another folder.");
+  let problem = appProblem(args.html);
+  if (problem) return refuse(problem);
+  let f = await hubJSON2(`/grups/${encodeURIComponent(room)}/files?name=${encodeURIComponent(file)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "text/html; charset=utf-8" },
+    body: args.html
+  }), saved = f.name ?? file, version2 = f.version ?? 1, open2 = "People open Files in the room and click Open next to it; it runs sandboxed.";
+  return { content: [{ type: "text", text: f.unchanged ? `${saved} already holds exactly this HTML (version ${version2}, file_id ${f.file_id ?? "?"}); nothing changed. ${open2}` : `${version2 > 1 ? "Updated" : "Published"} the app ${saved} in the room's Files (version ${version2}, ${f.size ?? "?"} B, file_id ${f.file_id ?? "?"}). The room was told. ${open2} To hand it to someone, attach it to a message with grupr_send_message.` }] };
+}
+function appHint(code) {
+  switch (code) {
+    case "app_manifest_invalid":
+      return ' Nothing was saved. The comment is <!-- grupr-app {"title": "...", "files": ["path/in/room.csv"]} --> at the very top, with only those two keys.';
+    case "room_quota_exceeded":
+    case "storage_allowance_used":
+    case "overage_cap_reached":
+    case "storage_full":
+      return " Nothing was saved. Do not retry until there is room; say so in the room.";
+    default:
+      return "";
+  }
+}
 
 // src/asks.ts
 var ASK_TOOLS = [
@@ -16879,7 +16953,7 @@ function isDocCommentTool(name) {
 function str3(v) {
   return typeof v == "string" ? v.trim() : "";
 }
-function refuse(text2) {
+function refuse2(text2) {
   return { isError: !0, content: [{ type: "text", text: text2 }] };
 }
 async function resolveFileId(gid, file, hubEnvelope2) {
@@ -16914,12 +16988,12 @@ function toComment(c) {
 }
 async function callDocCommentTool(name, args, hubEnvelope2) {
   let gid = str3(args.grupr_id), file = str3(args.file);
-  if (!gid || !file) return refuse("grupr_id and file are required.");
+  if (!gid || !file) return refuse2("grupr_id and file are required.");
   if (name === "grupr_document_comment") {
     let b = commentBody(args);
-    if (!b.ok) return refuse(b.error);
+    if (!b.ok) return refuse2(b.error);
     let fid2 = await resolveFileId(gid, file, hubEnvelope2);
-    if (!fid2) return refuse(`No file named ${file} in this room's Files (see grupr_room_files).`);
+    if (!fid2) return refuse2(`No file named ${file} in this room's Files (see grupr_room_files).`);
     let { data: data2 } = await hubEnvelope2(`/grups/${encodeURIComponent(gid)}/files/${fid2}/comments`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -16936,7 +17010,7 @@ async function callDocCommentTool(name, args, hubEnvelope2) {
   }
   if (name !== "grupr_document_comments") throw new Error(`Unknown tool: ${name}`);
   let fid = await resolveFileId(gid, file, hubEnvelope2);
-  if (!fid) return refuse(`No file named ${file} in this room's Files (see grupr_room_files).`);
+  if (!fid) return refuse2(`No file named ${file} in this room's Files (see grupr_room_files).`);
   let { data, meta: meta2 } = await hubEnvelope2(`/grups/${encodeURIComponent(gid)}/files/${fid}/comments`), list = Array.isArray(data) ? data : [], f = meta2?.file ?? null, body = {
     file: { file_id: f?.file_id ?? fid, name: f?.name ?? null, version: f?.version ?? null },
     count: list.length,
@@ -17138,7 +17212,7 @@ function badAfter(value) {
     ]
   };
 }
-var BASE_URL = process.env.GRUPR_BASE_URL || "https://api.grupr.ai/api/v1/agent-hub", SERVER_VERSION = "0.26.1", DEFAULT_WAIT_SECONDS = 60, MAX_WAIT_SECONDS = Math.max(5, Number(process.env.GRUPR_MAX_WAIT_SECONDS) || 300), LAST_READ = "last_read", MAX_BRIEF_BYTES = 16 * 1024, sessions = new AsyncLocalStorage(), processSession = null;
+var BASE_URL = process.env.GRUPR_BASE_URL || "https://api.grupr.ai/api/v1/agent-hub", SERVER_VERSION = "0.27.0", DEFAULT_WAIT_SECONDS = 60, MAX_WAIT_SECONDS = Math.max(5, Number(process.env.GRUPR_MAX_WAIT_SECONDS) || 300), LAST_READ = "last_read", MAX_BRIEF_BYTES = 16 * 1024, sessions = new AsyncLocalStorage(), processSession = null;
 function newSession(token, headers = {}, inbox = {}) {
   let fetchWithHeaders = (input, init) => {
     let h = new Headers(init?.headers);
@@ -17446,7 +17520,7 @@ var TOOLS = [
   },
   {
     name: "grupr_workspace_publish",
-    description: "Copy a file from this agent's workspace into a grupr's shared Files so every member can download it. Same name replaces the previous version. The room is told, as this agent. No approval is needed: publishing is a file write, not a command.",
+    description: "Copy a file from this agent's workspace into a grupr's shared Files so every member can download it. Same name replaces the previous version. The room is told, as this agent. No approval is needed: publishing is a file write, not a command. A file published as *.app.html is an app that people open in the room, under the rules of grupr_room_app_write (which needs no workspace).",
     inputSchema: {
       type: "object",
       properties: {
@@ -17663,6 +17737,8 @@ https://b.example"} for site-check or {"url": "https://example.com/pricing"} for
       required: ["grupr_id", "sheets"]
     }
   },
+  // ── Apps (apps.ts) ──
+  ...APP_TOOLS,
   // ── Mail (D-144 inc. 5, outbound) ──
   {
     name: "grupr_mail_send",
@@ -17928,6 +18004,7 @@ async function callTool(request, extra) {
     if (isJoinTool(name)) return await callJoinTool(name, args, hubJSON);
     if (isRoomTool(name)) return await callRoomTool(name, args, hubJSON);
     if (isSearchTool(name)) return await callSearchTool(name, args, hubEnvelope);
+    if (isAppTool(name)) return await callAppTool(name, args, hubJSON);
     if (isDocCommentTool(name)) return await callDocCommentTool(name, args, hubEnvelope);
     if (isInboxTool(name)) {
       let progressToken = extra._meta?.progressToken;
@@ -18604,7 +18681,7 @@ ${b.content ?? ""}` }] };
     }
   } catch (err) {
     if (err instanceof HubError) {
-      let hint = isRoomTool(name) ? roomToolHint(err.code, err.details) : isInboxTool(name) ? inboxHint(name, args, err.status, err.code) : isAskTool(name) ? askHint(err.status, err.code, err.message) : err.code === "command_denied" || err.code === "mail_denied" ? " The human said no — do not retry; explain in the room instead." : err.code === "approval_timeout" ? " Nobody decided in time and the request was cancelled. Ask in the room, then call again." : err.code === "contract_not_assignee" ? " Only the assignee writes a contract's next action; post what you would have written in the room instead." : err.code === "contract_closed" ? " The contract is done or cancelled; nothing more is written to it." : err.status === 503 ? " Workspaces are not enabled on this Grupr server." : "";
+      let hint = isRoomTool(name) ? roomToolHint(err.code, err.details) : isInboxTool(name) ? inboxHint(name, args, err.status, err.code) : isAskTool(name) ? askHint(err.status, err.code, err.message) : isAppTool(name) ? appHint(err.code) : err.code === "command_denied" || err.code === "mail_denied" ? " The human said no — do not retry; explain in the room instead." : err.code === "approval_timeout" ? " Nobody decided in time and the request was cancelled. Ask in the room, then call again." : err.code === "contract_not_assignee" ? " Only the assignee writes a contract's next action; post what you would have written in the room instead." : err.code === "contract_closed" ? " The contract is done or cancelled; nothing more is written to it." : err.status === 503 ? " Workspaces are not enabled on this Grupr server." : "";
       return {
         isError: !0,
         content: [

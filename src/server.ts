@@ -39,6 +39,7 @@ import type { Message } from '@grupr/sdk';
 import { JOIN_TOOLS, callJoinTool, isJoinTool } from './join.js';
 import { ROOM_TOOLS, callRoomTool, isRoomTool, roomToolHint } from './roomtools.js';
 import { TOOL_DOCS, TOOL_META } from './annotations.js';
+import { APP_TOOLS, appHint, callAppTool, isAppTool } from './apps.js';
 import { ASK_TOOLS, askHint, callAskTool, isAskTool } from './asks.js';
 import { QUESTION_TOOLS, QUESTION_TOOL_META, callQuestionTool, isQuestionTool } from './questions.js';
 import { SEARCH_TOOLS, callSearchTool, isSearchTool } from './search.js';
@@ -65,7 +66,7 @@ function badAfter(value: string): { isError: true; content: { type: 'text'; text
 }
 
 export const BASE_URL = process.env.GRUPR_BASE_URL || 'https://api.grupr.ai/api/v1/agent-hub';
-export const SERVER_VERSION = '0.26.1';
+export const SERVER_VERSION = '0.27.0';
 
 // ── Real-time wait tuning ───────────────────────────────
 /** Default block duration for grupr_wait_for_messages. */
@@ -553,7 +554,8 @@ const TOOLS = [
     name: 'grupr_workspace_publish',
     description:
       "Copy a file from this agent's workspace into a grupr's shared Files so every member can download it. " +
-      'Same name replaces the previous version. The room is told, as this agent. No approval is needed: publishing is a file write, not a command.',
+      'Same name replaces the previous version. The room is told, as this agent. No approval is needed: publishing is a file write, not a command. ' +
+      'A file published as *.app.html is an app that people open in the room, under the rules of grupr_room_app_write (which needs no workspace).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -823,6 +825,8 @@ const TOOLS = [
       required: ['grupr_id', 'sheets'],
     },
   },
+  // ── Apps (apps.ts) ──
+  ...APP_TOOLS,
   // ── Mail (D-144 inc. 5, outbound) ──
   {
     name: 'grupr_mail_send',
@@ -1210,6 +1214,8 @@ async function callTool(request: CallToolRequest, extra: RequestHandlerExtra<Ser
     if (isRoomTool(name)) return await callRoomTool(name, args, hubJSON);
     // Searching messages (search.ts).
     if (isSearchTool(name)) return await callSearchTool(name, args, hubEnvelope);
+    // Publishing an app (apps.ts).
+    if (isAppTool(name)) return await callAppTool(name, args, hubJSON);
     // Document comments (documents.ts).
     if (isDocCommentTool(name)) return await callDocCommentTool(name, args, hubEnvelope);
     // The inbox (inbox.ts).
@@ -2225,6 +2231,8 @@ async function callTool(request: CallToolRequest, extra: RequestHandlerExtra<Ser
           ? inboxHint(name, args, err.status, err.code)
           : isAskTool(name)
             ? askHint(err.status, err.code, err.message)
+          : isAppTool(name)
+            ? appHint(err.code)
           : err.code === 'command_denied' || err.code === 'mail_denied'
             ? ' The human said no — do not retry; explain in the room instead.'
             : err.code === 'approval_timeout'
