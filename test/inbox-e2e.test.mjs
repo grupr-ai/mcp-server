@@ -8,6 +8,7 @@
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
@@ -407,7 +408,7 @@ test('a client that never sends the session id works as before, without a name; 
   const init = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'x', version: '0' } } };
   const hello = await rpc('', {}, { body: init });
   assert.match(hello.headers.get('mcp-session-id'), UUID);
-  assert.equal((await hello.json()).result.serverInfo.version, '0.27.0');
+  assert.equal((await hello.json()).result.serverInfo.version, JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
   for (const [session, client] of [
     [undefined, undefined],
     ['not-one-of-ours', undefined],
