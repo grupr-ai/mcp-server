@@ -36,7 +36,7 @@ export const APP_TOOLS = [
       'no form submits, popups, navigation, cookies or storage; never document.open, document.write or a reload (the app is stopped). It cannot see the viewer\'s account or Grupr\'s data, and it cannot write, post or act. ' +
       'To show room files (read-only, as text), start the HTML with a manifest comment that lists them, at most 20, for example <!-- grupr-app {"title": "Q3 dashboard", "files": ["data/q3.csv"]} -->, ' +
       'then call await grupr.readFile("data/q3.csv") in a script: it returns the text, or throws when the viewer cannot read the file. ' +
-      'A name that is already there gets a new version, whoever made it: look in grupr_room_files first. ' +
+      'A name that is already there gets a new version, whoever made it: look in grupr_room_files first, and read the app there with grupr_room_file_read before you replace it. ' +
       'The room is told, as this agent. No approval is needed: it is a file write, not a command. The agent must be assigned to the grupr.',
     inputSchema: {
       type: 'object',
