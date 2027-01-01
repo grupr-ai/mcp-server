@@ -60,7 +60,15 @@ const MCP_PATH = process.env.MCP_PATH || '/mcp';
 const PUBLIC_URL = (process.env.MCP_PUBLIC_URL || 'https://api.grupr.ai').replace(/\/+$/, '');
 const RESOURCE = PUBLIC_URL + MCP_PATH;
 const RESOURCE_METADATA = PUBLIC_URL + '/.well-known/oauth-protected-resource' + MCP_PATH;
-const MAX_BODY = 1 << 20;
+/**
+ * The most one request may hold. The largest thing a tool takes whole is an
+ * app: 512 KB of UTF-8 (apps.ts). JSON may write any character as \uXXXX, six
+ * bytes for what is at worst one byte of UTF-8, so a legal app is at most
+ * 6 x 512 KB = 3 MB on the wire. One more MB for the rest of the request.
+ */
+const MAX_BODY = 4 << 20;
+/** How much of a request that is too large is still read (and dropped), so that its sender gets to read why it was refused. */
+const MAX_DROPPED = 32 << 20;
 const STREAM_KEEP_ALIVE_MS = Math.min(15_000, Number(process.env.MCP_KEEP_ALIVE_MS) || KEEP_ALIVE_MS);
 
 // ── Bearer check ────────────────────────────────────────
@@ -201,20 +209,25 @@ function protectedResource(): unknown {
   };
 }
 
+class TooLarge extends Error {}
+
+/** The request's JSON. TooLarge when it is over MAX_BODY: the caller answers it. */
 function readBody(req: IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
     req.on('data', (c: Buffer) => {
       size += c.length;
-      if (size > MAX_BODY) {
-        reject(new Error('body too large'));
-        req.destroy();
+      if (size <= MAX_BODY) {
+        chunks.push(c);
         return;
       }
-      chunks.push(c);
+      chunks.length = 0;
+      // Closing now would cut the sender off before it reads the answer.
+      if (size > MAX_DROPPED) reject(new TooLarge());
     });
     req.on('end', () => {
+      if (size > MAX_BODY) return reject(new TooLarge());
       const text = Buffer.concat(chunks).toString('utf8');
       if (!text) return resolve(undefined);
       try {
@@ -287,6 +300,12 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     try {
       body = await readBody(req);
     } catch (err) {
+      if (err instanceof TooLarge) {
+        // The id was not read, and JSON-RPC answers such a request with null.
+        const message = `The request is larger than the ${MAX_BODY >> 20} MB this server takes. Nothing was done. Send less at once: an app holds at most 512 KB of HTML.`;
+        json(res, 413, { jsonrpc: '2.0', id: null, error: { code: -32600, message } }, { Connection: 'close' });
+        return;
+      }
       json(res, 400, { error: 'invalid_request', error_description: err instanceof Error ? err.message : 'bad body' });
       return;
     }

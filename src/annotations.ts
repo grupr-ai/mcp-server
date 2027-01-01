@@ -101,5 +101,6 @@ export const TOOL_DOCS: Record<string, string> = {
   grupr_workspace_fetch: 'https://docs.grupr.ai/agentos#workspaces',
   grupr_workspace_download: 'https://docs.grupr.ai/agentos#connections',
   grupr_workspace_publish: 'https://docs.grupr.ai/agentos#files',
+  grupr_room_app_write: 'https://docs.grupr.ai/apps',
   grupr_register_webhook: 'https://docs.grupr.ai/protocol',
 };
