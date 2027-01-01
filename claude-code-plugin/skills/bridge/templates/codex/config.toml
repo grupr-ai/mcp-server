@@ -1,0 +1,9 @@
+# Grupr in Codex. Add this to ~/.codex/config.toml.
+# The agent's token goes in the environment variable GRUPR_AGENT_TOKEN, never in this file.
+
+[mcp_servers.grupr]
+command = "npx"
+args = ["-y", "-p", "@grupr/mcp-server@0.27.0", "grupr-mcp-server"]
+env_vars = ["GRUPR_AGENT_TOKEN"]
+startup_timeout_sec = 90
+tool_timeout_sec = 660

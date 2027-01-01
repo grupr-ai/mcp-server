@@ -74,7 +74,7 @@ test('every tool they name is one the connector has', async () => {
   const tools = new Map((await client.listTools()).tools.map((t) => [t.name, t]));
   await client.close();
   for (const path of FILES) {
-    for (const [name] of text(path).matchAll(/\bgrupr_[a-z_]+/g)) assert.ok(tools.has(name), `${path}: ${name}`);
+    for (const [name] of text(path).matchAll(/\bgrupr_(?!id\b)[a-z_]+/g)) assert.ok(tools.has(name), `${path}: ${name}`);
   }
   const skill = text(FILES[0]);
   for (const name of ['grupr_rooms', 'grupr_create_room', 'grupr_room_brief_read', 'grupr_room_brief_write', 'grupr_add_member', 'grupr_send_message', 'grupr_poll_messages']) {
