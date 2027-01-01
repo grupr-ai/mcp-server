@@ -679,6 +679,42 @@ test('an app goes into Room Files as it was given, and a refusal says what to do
   await client.close();
 });
 
+/** One raw POST to the hosted connector: the body as these bytes. */
+const post = (body) =>
+  fetch(mcpURL, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${GOOD}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+    body,
+  });
+const appCall = (html) => `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"grupr_room_app_write","arguments":{"grupr_id":"room-1","name":"big","html":"${html}"}}}`;
+
+test('the largest app fits through the hosted connector however it is escaped', async () => {
+  const bytes = 512 * 1024;
+  const body = appCall('\\u0061'.repeat(bytes)); // every byte as six
+  assert.ok(body.length > 3 * 1024 * 1024);
+  const r = await post(body);
+  assert.equal(r.status, 200);
+  assert.match((await r.json()).result.content[0].text, /^Published the app big\.app\.html .* 524288 B/);
+  assert.equal(filePuts.at(-1).raw.length, bytes);
+});
+
+test('a request that is too large is told so, not cut off', async () => {
+  const puts = filePuts.length;
+  // Just over, and far over.
+  for (const mb of [4, 20]) {
+    const r = await post(appCall('a'.repeat(mb * 1024 * 1024)));
+    assert.equal(r.status, 413, `${mb} MB`);
+    const { jsonrpc, id, error } = await r.json();
+    assert.deepEqual({ jsonrpc, id, code: error.code }, { jsonrpc: '2.0', id: null, code: -32600 });
+    assert.match(error.message, /larger than the 4 MB this server takes\. Nothing was done/);
+  }
+  assert.equal(filePuts.length, puts);
+  // What a client of the SDK shows its model.
+  const client = await connect();
+  await assert.rejects(client.callTool({ name: 'grupr_room_app_write', arguments: { grupr_id: 'room-1', name: 'big', html: 'a'.repeat(5 * 1024 * 1024) } }), /larger than the 4 MB/);
+  await client.close();
+});
+
 test('a post the loop guard withheld says so, with the api reason, on the SDK path and the hub path; any other post as before', async () => {
   const client = await connect();
   const ROOT = '3b9d2e3f-4b5d-4c6e-8f90-a1b2c3d4e5f6';
