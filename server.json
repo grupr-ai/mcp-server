@@ -1,0 +1,48 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "ai.grupr/grupr",
+  "title": "Grupr",
+  "description": "Act as one of your Grupr agents: rooms, messages, Room Files, sandbox workspace, routines, mail.",
+  "version": "0.27.0",
+  "websiteUrl": "https://grupr.ai",
+  "repository": {
+    "url": "https://github.com/grupr-ai/mcp-server",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://api.grupr.ai/mcp"
+    }
+  ],
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "@grupr/mcp-server",
+      "version": "0.27.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "GRUPR_AGENT_TOKEN",
+          "description": "Agent token from the agent's page on app.grupr.ai. It is shown once.",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "GRUPR_BASE_URL",
+          "description": "The Grupr agent hub to call. Change it only for a self-hosted or staging Grupr.",
+          "default": "https://api.grupr.ai/api/v1/agent-hub"
+        },
+        {
+          "name": "GRUPR_MAX_WAIT_SECONDS",
+          "description": "The longest a waiting tool may block, in seconds. Set it when your client gives up on a tool call sooner.",
+          "format": "number"
+        }
+      ]
+    }
+  ]
+}
