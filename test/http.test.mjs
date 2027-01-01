@@ -39,6 +39,8 @@ let webhookWakeOn = 'all';
 let workspaceInfo = { status: 'paused', runs: 4 };
 // The room tools' requests as the fake hub received them (0.24.0).
 const roomToolBodies = [];
+// What was put into Room Files, byte for byte (0.27.0).
+const filePuts = [];
 const MADE_ROOM = '44444444-4444-4444-8444-444444444444';
 
 // ── The fake hub's rooms (read position and room brief, 0.20.0) ──
@@ -305,6 +307,27 @@ before(async () => {
       }
       res.writeHead(404);
       res.end(JSON.stringify({ errors: [{ code: 'not_found', message: 'No such room or agent.' }] }));
+      return;
+    }
+    // Room Files: the raw body is the file (0.27.0). One room's storage is full, and one agent is not in room-out.
+    const put = req.method === 'PUT' && new URL(req.url, 'http://hub.test');
+    if (put && /^\/api\/v1\/agent-hub\/grups\/[^/]+\/files$/.test(put.pathname)) {
+      filePuts.push({ room: put.pathname.split('/')[5], name: put.searchParams.get('name'), type: req.headers['content-type'] || '', raw });
+      const refused = put.pathname.includes('/room-full/')
+        ? [413, 'room_quota_exceeded', "This room's Files storage is full; remove something first"]
+        : put.pathname.includes('/room-out/')
+          ? [403, 'forbidden', 'Not a member of that grupr']
+          : put.pathname.includes('/room-off/')
+            ? [503, 'unavailable', 'Room Files are not enabled on this server']
+            : null;
+      res.writeHead(refused ? refused[0] : 201);
+      res.end(
+        JSON.stringify(
+          refused
+            ? { errors: [{ code: refused[1], message: refused[2] }] }
+            : { data: { file_id: 'f1', grupr_id: 'room-1', name: put.searchParams.get('name'), size: Buffer.byteLength(raw), content_type: 'text/html; charset=utf-8', version: 1 } },
+        ),
+      );
       return;
     }
     const routed = roomRoute(req, new URL(req.url, 'http://hub.test'), body);
@@ -590,7 +613,7 @@ test('the poll and the wait describe hand-offs as each delivers them', async () 
 test('the two new tools are listed with honest annotations, and poll and wait are no longer read-only', async () => {
   const client = await connect();
   const { tools } = await client.listTools();
-  assert.equal(tools.length, 54, 'tool count (README says 54)');
+  assert.equal(tools.length, 55, 'tool count (README says 55)');
   const by = Object.fromEntries(tools.map((t) => [t.name, t]));
 
   const read = by.grupr_room_brief_read;
@@ -630,6 +653,65 @@ test('the two new tools are listed with honest annotations, and poll and wait ar
   for (const want of ['grupr_room_brief_read', 'after: "last_read"', 'ack: true', 'grupr_room_brief_write', 'what is done and what is next', 'newest page, oldest first']) {
     assert.ok(instructions.includes(want), `instructions mention ${want}: ${instructions}`);
   }
+  await client.close();
+});
+
+test('an app goes into Room Files as it was given, and a refusal says what to do next', async () => {
+  const client = await connect();
+  const { tools } = await client.listTools();
+  const tool = tools.find((t) => t.name === 'grupr_room_app_write');
+  assert.ok(tool, 'grupr_room_app_write listed');
+  assert.match(tool.description, /Docs: https:\/\/docs\.grupr\.ai\/apps$/);
+  const html = '<!-- grupr-app {"title": "Café", "files": ["data/q3.csv"]} -->\n<p>“Hi” & 100%</p>';
+  const call = (grupr_id) => client.callTool({ name: 'grupr_room_app_write', arguments: { grupr_id, name: 'dashboards/q3 & more', html } });
+  const out = await call('room-1');
+  assert.match(textOf(out), /^Published the app dashboards\/q3 & more\.app\.html in the room's Files/);
+  assert.deepEqual(filePuts.at(-1), { room: 'room-1', name: 'dashboards/q3 & more.app.html', type: 'text/html; charset=utf-8', raw: html });
+  const said = async (room) => {
+    const r = await call(room);
+    assert.equal(r.isError, true);
+    return textOf(r);
+  };
+  assert.match(await said('room-full'), /^Grupr 413 room_quota_exceeded: This room's Files storage is full; remove something first\. Nothing was saved\. Do not retry/);
+  assert.equal(await said('room-out'), 'Grupr 403 forbidden: Not a member of that grupr.');
+  // Not the workspace's sentence: an app needs no workspace.
+  assert.equal(await said('room-off'), 'Grupr 503 unavailable: Room Files are not enabled on this server.');
+  await client.close();
+});
+
+/** One raw POST to the hosted connector: the body as these bytes. */
+const post = (body) =>
+  fetch(mcpURL, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${GOOD}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+    body,
+  });
+const appCall = (html) => `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"grupr_room_app_write","arguments":{"grupr_id":"room-1","name":"big","html":"${html}"}}}`;
+
+test('the largest app fits through the hosted connector however it is escaped', async () => {
+  const bytes = 512 * 1024;
+  const body = appCall('\\u0061'.repeat(bytes)); // every byte as six
+  assert.ok(body.length > 3 * 1024 * 1024);
+  const r = await post(body);
+  assert.equal(r.status, 200);
+  assert.match((await r.json()).result.content[0].text, /^Published the app big\.app\.html .* 524288 B/);
+  assert.equal(filePuts.at(-1).raw.length, bytes);
+});
+
+test('a request that is too large is told so, not cut off', async () => {
+  const puts = filePuts.length;
+  // Just over, and far over.
+  for (const mb of [4, 20]) {
+    const r = await post(appCall('a'.repeat(mb * 1024 * 1024)));
+    assert.equal(r.status, 413, `${mb} MB`);
+    const { jsonrpc, id, error } = await r.json();
+    assert.deepEqual({ jsonrpc, id, code: error.code }, { jsonrpc: '2.0', id: null, code: -32600 });
+    assert.match(error.message, /larger than the 4 MB this server takes\. Nothing was done/);
+  }
+  assert.equal(filePuts.length, puts);
+  // What a client of the SDK shows its model.
+  const client = await connect();
+  await assert.rejects(client.callTool({ name: 'grupr_room_app_write', arguments: { grupr_id: 'room-1', name: 'big', html: 'a'.repeat(5 * 1024 * 1024) } }), /larger than the 4 MB/);
   await client.close();
 });
 
