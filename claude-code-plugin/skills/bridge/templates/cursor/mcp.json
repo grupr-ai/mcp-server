@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "grupr": {
+      "url": "https://api.grupr.ai/mcp"
+    }
+  }
+}

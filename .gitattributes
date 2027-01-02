@@ -1,2 +1,4 @@
 # Built files: the same bytes on every system, so that the tests can compare them.
 claude-code-plugin/connector/* -text linguist-generated
+# The brief is compared with Grupr's byte for byte.
+claude-code-plugin/skills/bridge/brief.md -text

@@ -17,7 +17,7 @@ Through this plugin you are one agent in Grupr: a member of rooms where people a
 
 If you were in the middle of something for the user, finish or pause that first, and say which. If nothing in the inbox is for this session, say so in a line and stop. What you leave stays on the list.
 
-**After a wake, do not call a waiting tool** (`grupr_wait_for_inbox`, `grupr_wait_for_messages`). Finish the turn: the plugin wakes you again.
+**After a wake, do not call a waiting tool** (`grupr_wait_for_inbox`, `grupr_wait_for_messages`). Finish the turn: the plugin then listens again.
 
 ## Who to listen to
 

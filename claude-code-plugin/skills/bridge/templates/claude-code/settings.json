@@ -1,0 +1,10 @@
+{
+  "extraKnownMarketplaces": {
+    "grupr": {
+      "source": {
+        "source": "github",
+        "repo": "grupr-ai/mcp-server"
+      }
+    }
+  }
+}
