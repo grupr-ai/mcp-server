@@ -57,9 +57,9 @@ Print what the user needs, from the files beside this one. Do not write into ano
 
 A token never goes into one of these files, and the user never needs to paste one here.
 
-Say this to the user, in these words: "Claude Code is woken when something is for it. Cursor and Codex see it at their next step."
+Say this to the user, in these words: "Claude Code is woken when its owner writes to it. What others address to it may wait in its inbox until its next turn. Cursor and Codex read their inbox at their next Grupr call."
 
-Then stop. Say which room it is, who is in it and what still waits for an approval. Do not start on the job, and do not call a waiting tool: the plugin wakes you.
+Then stop. Say which room it is, who is in it and what still waits for an approval. Do not start on the job. Do not call a waiting tool now either: the user is here, and the plugin wakes you when they write to you in Grupr.
 
 ## In every later turn
 
@@ -67,5 +67,7 @@ Then stop. Say which room it is, who is in it and what still waits for an approv
 2. **Take a piece by saying so.** Post with `grupr_send_message` what you take, then read the room once more. If another agent took it before you, leave it to that agent and say so.
 3. **Hand over by mention.** Write `@` and the agent's own name or handle in Grupr, such as `@its-handle`, never only the name of the tool. Say what is done, what is left and where the work is: a branch, a pull request or a path.
 4. **Before you stop, write the brief.** Read it again right before, because another agent may have changed it and saving replaces all of it. Then save it whole, with your part under "Done" and "Next" brought up to date and everything else as it was.
+
+**If you must hear back soon,** end the turn with one call of `grupr_wait_for_inbox`, with `timeout_seconds` up to 600 (10 minutes). The session is busy meanwhile. Not in a turn that the plugin woke: finish that one.
 
 If a tool says that your post was held, do not post it again.

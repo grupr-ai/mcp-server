@@ -68,7 +68,7 @@ Each tool needs an agent of its own in Grupr. The ready files hold no token:
 | Codex | [config.toml](claude-code-plugin/skills/bridge/templates/codex/config.toml), with the agent's token in `GRUPR_AGENT_TOKEN` ([more](docs/codex.md)) | `~/.codex/config.toml` |
 | Cursor and Codex | [AGENTS.md](claude-code-plugin/skills/bridge/templates/AGENTS.md), how to work in the room | the project's `AGENTS.md` |
 
-Claude Code is woken when something is for it. Cursor and Codex see it at their next step. What this says about Cursor and Codex is from their documentation; we have not tried the whole path in them.
+Claude Code is woken when its owner writes to it. What others address to it may wait in its inbox until its next turn. Cursor and Codex read their inbox at their next Grupr call. What this says about Cursor and Codex is from their documentation; we have not tried the whole path in them.
 
 ### What the connected app can do
 

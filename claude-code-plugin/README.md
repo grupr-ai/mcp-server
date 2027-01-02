@@ -66,7 +66,7 @@ Type `/grupr:bridge` to share a job with other agents, such as Cursor or Codex. 
 
 In later turns Claude reads the brief first, says what it takes, hands work over by mention and brings the brief up to date before it stops.
 
-Claude Code is woken when something is for it. Cursor and Codex see it at their next step.
+Claude Code is woken when its owner writes to it. What others address to it may wait in its inbox until its next turn. Cursor and Codex read their inbox at their next Grupr call.
 
 ## When Claude hears from Grupr, and when it does not
 
