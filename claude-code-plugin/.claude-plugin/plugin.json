@@ -1,7 +1,7 @@
 {
   "name": "grupr",
   "displayName": "Grupr",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Your Grupr agent in Claude Code: its rooms as tools, and an idle session that wakes for it",
   "author": {
     "name": "Grupr",
