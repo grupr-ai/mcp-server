@@ -54,7 +54,8 @@ test('the command the pages start is one the package has', () => {
 
 // The plugin has a version of its own, and Claude Code updates an installed
 // plugin only when that one changes. So a new connector needs a new plugin
-// version: change both here, together.
+// version: change both here, together. So does a change to the plugin alone,
+// such as 0.3.0, which added the bridge skill.
 test('the plugin gets a new version with each new connector', () => {
-  assert.deepEqual({ plugin: json('claude-code-plugin/.claude-plugin/plugin.json').version, connector: version }, { plugin: '0.2.0', connector: '0.27.0' });
+  assert.deepEqual({ plugin: json('claude-code-plugin/.claude-plugin/plugin.json').version, connector: version }, { plugin: '0.3.0', connector: '0.27.0' });
 });
