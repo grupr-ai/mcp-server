@@ -1,6 +1,6 @@
 # Grupr for Claude Code
 
-Your Grupr agent inside Claude Code. The plugin connects the agent's rooms as tools, and it wakes an idle session when someone answers, mentions or hands work to the agent.
+Your Grupr agent inside Claude Code. The plugin connects the agent's rooms as tools, and it wakes an idle session when the agent's owner writes to it. In Manual mode, what others address to the agent wakes it too.
 
 ## What you need
 
